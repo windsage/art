@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
+#include "membarrier.h"
+
 #include <gtest/gtest.h>
 
-#include "membarrier.h"
+namespace {
 
 class ScopedErrnoCleaner {
  public:
@@ -24,15 +26,70 @@ class ScopedErrnoCleaner {
   ~ScopedErrnoCleaner() { errno = 0; }
 };
 
-bool HasMembarrier(art::MembarrierCommand cmd) {
+bool HasMembarrier(int cmd) {
   ScopedErrnoCleaner errno_cleaner;
-  int supported_cmds = art::membarrier(art::MembarrierCommand::kQuery);
-  return (supported_cmds > 0) && ((supported_cmds & static_cast<int>(cmd)) != 0);
+  int supported_cmds = art::membarrier(MEMBARRIER_CMD_QUERY);
+  return (supported_cmds > 0) && ((supported_cmds & cmd) != 0);
 }
+
+// The membarrier registration APIs modify process state and cannot be undone.
+// As such, it is useful to test these APIs in a child process.
+// WARNING: This helper can only be safely used in single threaded tests.
+class ForkHelper {
+ public:
+  ForkHelper() {}
+  ~ForkHelper() {}
+
+  template <class Callback>
+  pid_t RunInForkedProcess(Callback action) {
+    pid_t pid = fork();
+    EXPECT_GE(pid, 0) << "fork";
+    if (pid == 0) {
+      // Child process.
+      action();
+      _exit(testing::Test::HasFailure());
+    }
+    child_ = pid;
+    return pid;
+  }
+
+  testing::AssertionResult WaitForChild() {
+    while (true) {
+      int wstatus = 0;
+      pid_t pid = wait(&wstatus);
+      if (pid == -1) {
+        if (errno == EINTR) {
+          continue;
+        }
+        if (errno == ECHILD) {
+          // Done!
+          return testing::AssertionSuccess();
+        }
+        // Unexpected result.
+        return testing::AssertionFailure() << "wait error: " << strerror(errno);
+      }
+      if (pid != child_) {
+        return testing::AssertionFailure() << "unexpected pid: " << pid;
+      }
+      if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        return testing::AssertionFailure()
+               << "unexpected exit status: "
+               << "wait_status: WIFEXITED(wstatus) = " << WIFEXITED(wstatus)
+               << ", WEXITSTATUS(wstatus) = " << WEXITSTATUS(wstatus)
+               << ", WTERMSIG(wstatus) = " << WTERMSIG(wstatus);
+      }
+    }
+  }
+
+ private:
+  pid_t child_{0};
+};
+
+}  // namespace
 
 TEST(membarrier, query) {
   ScopedErrnoCleaner errno_cleaner;
-  int supported = art::membarrier(art::MembarrierCommand::kQuery);
+  int supported = art::membarrier(MEMBARRIER_CMD_QUERY);
   if (errno == 0) {
     ASSERT_LE(0, supported);
   } else {
@@ -41,44 +98,47 @@ TEST(membarrier, query) {
 }
 
 TEST(membarrier, global_barrier) {
-  if (!HasMembarrier(art::MembarrierCommand::kGlobal)) {
-    GTEST_LOG_(INFO) << "MembarrierCommand::kGlobal not supported, skipping test.";
+  if (!HasMembarrier(MEMBARRIER_CMD_GLOBAL)) {
+    GTEST_LOG_(INFO) << "MEMBARRIER_CMD_GLOBAL not supported, skipping test.";
     return;
   }
-  ASSERT_EQ(0, art::membarrier(art::MembarrierCommand::kGlobal));
+  ASSERT_EQ(0, art::membarrier(MEMBARRIER_CMD_GLOBAL));
 }
 
-static const char* MembarrierCommandToName(art::MembarrierCommand cmd) {
-#define CASE_VALUE(x) case (x): return #x;
+static const char* MembarrierCommandToName(int cmd) {
+#define CASE_VALUE(x) \
+  case (x):           \
+    return #x;
   switch (cmd) {
-    CASE_VALUE(art::MembarrierCommand::kQuery);
-    CASE_VALUE(art::MembarrierCommand::kGlobal);
-    CASE_VALUE(art::MembarrierCommand::kGlobalExpedited);
-    CASE_VALUE(art::MembarrierCommand::kRegisterGlobalExpedited);
-    CASE_VALUE(art::MembarrierCommand::kPrivateExpedited);
-    CASE_VALUE(art::MembarrierCommand::kRegisterPrivateExpedited);
-    CASE_VALUE(art::MembarrierCommand::kPrivateExpeditedSyncCore);
-    CASE_VALUE(art::MembarrierCommand::kRegisterPrivateExpeditedSyncCore);
+    CASE_VALUE(MEMBARRIER_CMD_QUERY);
+    CASE_VALUE(MEMBARRIER_CMD_GLOBAL);
+    CASE_VALUE(MEMBARRIER_CMD_GLOBAL_EXPEDITED);
+    CASE_VALUE(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED);
+    CASE_VALUE(MEMBARRIER_CMD_PRIVATE_EXPEDITED);
+    CASE_VALUE(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
+    CASE_VALUE(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
+    CASE_VALUE(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE);
   }
+  return "???";
 }
 
-static void TestRegisterAndBarrierCommands(art::MembarrierCommand membarrier_cmd_register,
-                                           art::MembarrierCommand membarrier_cmd_barrier) {
+static void TestRegisterAndBarrierCommands(int membarrier_cmd_register,
+                                           int membarrier_cmd_barrier) {
   if (!HasMembarrier(membarrier_cmd_register)) {
     GTEST_LOG_(INFO) << MembarrierCommandToName(membarrier_cmd_register)
-        << " not supported, skipping test.";
+                     << " not supported, skipping test.";
     return;
   }
   if (!HasMembarrier(membarrier_cmd_barrier)) {
     GTEST_LOG_(INFO) << MembarrierCommandToName(membarrier_cmd_barrier)
-        << " not supported, skipping test.";
+                     << " not supported, skipping test.";
     return;
   }
 
   ScopedErrnoCleaner errno_cleaner;
 
   // Check barrier use without prior registration.
-  if (membarrier_cmd_register == art::MembarrierCommand::kRegisterGlobalExpedited) {
+  if (membarrier_cmd_register == MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED) {
     // Global barrier use is always okay.
     ASSERT_EQ(0, art::membarrier(membarrier_cmd_barrier));
   } else {
@@ -96,16 +156,24 @@ static void TestRegisterAndBarrierCommands(art::MembarrierCommand membarrier_cmd
 }
 
 TEST(membarrier, global_expedited) {
-  TestRegisterAndBarrierCommands(art::MembarrierCommand::kRegisterGlobalExpedited,
-                                 art::MembarrierCommand::kGlobalExpedited);
+  TestRegisterAndBarrierCommands(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED,
+                                 MEMBARRIER_CMD_GLOBAL_EXPEDITED);
 }
 
 TEST(membarrier, private_expedited) {
-  TestRegisterAndBarrierCommands(art::MembarrierCommand::kRegisterPrivateExpedited,
-                                 art::MembarrierCommand::kPrivateExpedited);
+  ForkHelper helper;
+  helper.RunInForkedProcess([]() {
+    TestRegisterAndBarrierCommands(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                                   MEMBARRIER_CMD_PRIVATE_EXPEDITED);
+  });
+  ASSERT_TRUE(helper.WaitForChild());
 }
 
 TEST(membarrier, private_expedited_sync_core) {
-  TestRegisterAndBarrierCommands(art::MembarrierCommand::kRegisterPrivateExpeditedSyncCore,
-                                 art::MembarrierCommand::kPrivateExpeditedSyncCore);
+  ForkHelper helper;
+  helper.RunInForkedProcess([]() {
+    TestRegisterAndBarrierCommands(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+                                   MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
+  });
+  ASSERT_TRUE(helper.WaitForChild());
 }

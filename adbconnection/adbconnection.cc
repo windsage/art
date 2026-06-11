@@ -40,6 +40,7 @@
 #include "base/macros.h"
 #include "base/mutex.h"
 #include "base/socket_peer_is_trusted.h"
+#include "com_android_art_rw_flags.h"
 #include "debugger.h"
 #include "fd_transport.h"
 #include "jdwpargs.h"
@@ -60,6 +61,8 @@ static constexpr size_t kJdwpHeaderLen = 11U;
 /* DDM support */
 static constexpr uint8_t kJdwpDdmCmdSet = 199U;  // 0xc7, or 'G'+128
 static constexpr uint8_t kJdwpDdmCmd = 1U;
+static constexpr uint16_t kJdwpErrorNotImplemented = 99;
+static constexpr uint8_t kJdwpReplyFlag = 0x80;
 
 // Messages sent from the transport
 using dt_fd_forward::kListenStartMessage;
@@ -291,15 +294,15 @@ static art::ObjPtr<art::mirror::Object> CreateAdbConnectionThread(art::Thread* s
   }
   art::ArtField* system_thread_group_field =
       art::WellKnownClasses::java_lang_ThreadGroup_systemThreadGroup;
-  DCHECK(system_thread_group_field->GetDeclaringClass()->IsInitialized());
+  DCHECK(art::WellKnownClasses::java_lang_ThreadGroup->IsInitialized());
   // Avoid using `ArtField::GetObject` as it requires linking against `libdexfile` for
   // `operator<<(std::ostream&, Primitive::Type)`.
   art::Handle<art::mirror::Object> system_thread_group = hs.NewHandle(
-      system_thread_group_field->GetDeclaringClass()->GetFieldObject<art::mirror::Object>(
+      art::WellKnownClasses::java_lang_ThreadGroup->GetFieldObject<art::mirror::Object>(
           system_thread_group_field->GetOffset()));
   return art::WellKnownClasses::java_lang_Thread_init
       ->NewObject<'L', 'L', 'I', 'Z'>(
-          hs, self, system_thread_group, thr_name, /*niceness=*/0, /*daemon=*/true)
+          hs, self, system_thread_group, thr_name, art::kNormThreadPriority, /*daemon=*/true)
       .Get();
 }
 
@@ -484,6 +487,17 @@ void AdbConnectionState::SendDdmPacket(uint32_t id,
                                        DdmPacketType packet_type,
                                        uint32_t type,
                                        art::ArrayRef<const uint8_t> data) {
+  if (com::android::art::rw::flags::reject_ddm_packets_in_jdwp()) {
+    LOG(ERROR) << "Not sending ddms data of type "
+               << StringPrintf("%c%c%c%c",
+                               static_cast<char>(type >> 24),
+                               static_cast<char>(type >> 16),
+                               static_cast<char>(type >> 8),
+                               static_cast<char>(type))
+               << " due to DDM being disabled";
+    return;
+  }
+
   // Get the write_event early to fail fast.
   ScopedEventFdLock lk(adb_write_event_fd_);
   if (adb_connection_socket_ == -1 || !performed_handshake_) {
@@ -564,6 +578,29 @@ void AdbConnectionState::SendDdmPacket(uint32_t id,
                                static_cast<char>(type >> 8),
                                static_cast<char>(type),
                                data.size() + kDdmPacketHeaderSize);
+  }
+}
+
+void AdbConnectionState::SendJdwpError(uint32_t id, uint16_t error) {
+  alignas(sizeof(uint32_t)) uint8_t reply[kJdwpHeaderLen];
+  uint8_t* reply_data = reply;
+  *reinterpret_cast<uint32_t*>(reply_data) = htonl(kJdwpHeaderLen);
+  reply_data += sizeof(uint32_t);
+  *reinterpret_cast<uint32_t*>(reply_data) = htonl(id);
+  reply_data += sizeof(uint32_t);
+  *(reply_data++) = kJdwpReplyFlag;
+  *(reply_data++) = static_cast<uint8_t>(error >> 8);  // error code high byte
+  *(reply_data++) = static_cast<uint8_t>(error);       // error code low byte
+
+  ScopedEventFdLock lk(adb_write_event_fd_);
+  if (adb_connection_socket_ == -1) {
+    VLOG(jdwp) << "Not sending JDWP error due to no connection";
+    return;
+  }
+
+  ssize_t res = TEMP_FAILURE_RETRY(send(adb_connection_socket_.get(), reply, sizeof(reply), 0));
+  if (res < 0) {
+    PLOG(ERROR) << "Failed to send JDWP error reply";
   }
 }
 
@@ -881,6 +918,16 @@ void AdbConnectionState::HandleDataWithoutAgent(art::Thread* self) {
     return;
   }
   DCHECK_EQ(memcmp(full_pkt.data(), packet_header, sizeof(packet_header)), 0);
+
+  // At this point, we are dealing with a ddm packet which according to this flag, is no longer
+  // supported
+  if (com::android::art::rw::flags::reject_ddm_packets_in_jdwp()) {
+    LOG(ERROR) << "Rejecting incoming DDM packet due to DDM being disabled";
+    // Send JDWP NOT_IMPLEMENTED (99) error reply
+    SendJdwpError(pkt_id, kJdwpErrorNotImplemented);
+    return;
+  }
+
   size_t data_size = full_len - kPacketHeaderLen;
   if (data_size < (sizeof(uint32_t) * 2)) {
     // This is an error (the data isn't long enough) but to match historical behavior we need to
@@ -964,7 +1011,7 @@ void AdbConnectionState::AttachJdwpAgent(art::Thread* self) {
   std::string args = MakeAgentArg();
   VLOG(jdwp) << "Attaching JDWP agent with args '" << args << "'";
 
-  runtime->AttachAgent(/* env= */ nullptr,
+  runtime->AttachAgent(self->GetJniEnv(),
                        args,
                        /* class_loader= */ nullptr);
   if (self->IsExceptionPending()) {
