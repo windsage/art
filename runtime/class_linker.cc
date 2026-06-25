@@ -5441,7 +5441,13 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
     // verify at runtime.
     if (klass->ShouldVerifyAtRuntime()) {
       CHECK(Runtime::Current()->IsAotCompiler());
-      return verifier::FailureKind::kSoftFailure;
+      // `ClassLinker::VerifyClass()` must return the same failure kind on a retry.
+      // This assumption was previously broken by turning different failure kinds to
+      // a `kSoftFailure` on retry which can, for example, make the `VerifierDeps`
+      // collection non-deterministic for multi-threaded verification. Therefore we
+      // record the failure kind in the top two bits of the class flags. b/516486104
+      return enum_cast<verifier::FailureKind>(
+          klass->GetClassFlags() >> mirror::kClassFlagsAOTReVerifyFailureKindShift);
     }
 
     DCHECK_EQ(klass->GetStatus(), ClassStatus::kResolved);
@@ -5552,19 +5558,35 @@ verifier::FailureKind ClassLinker::VerifyClass(Thread* self,
   ResolveClassExceptionHandlerTypes(klass);
 
   if (Runtime::Current()->IsAotCompiler()) {
+    ClassStatus status = ClassStatus::kVerified;
     if (supertype != nullptr && supertype->ShouldVerifyAtRuntime()) {
       // Regardless of our own verification result, we need to verify the class
       // at runtime if the super class is not verified. This is required in case
       // we generate an app/boot image.
-      mirror::Class::SetStatus(klass, ClassStatus::kRetryVerificationAtRuntime, self);
+      status = ClassStatus::kRetryVerificationAtRuntime;
     } else if (verifier_failure == verifier::FailureKind::kNoFailure) {
-      mirror::Class::SetStatus(klass, ClassStatus::kVerified, self);
+      DCHECK_EQ(status, ClassStatus::kVerified);
     } else if (verifier_failure == verifier::FailureKind::kSoftFailure ||
                verifier_failure == verifier::FailureKind::kTypeChecksFailure) {
-      mirror::Class::SetStatus(klass, ClassStatus::kRetryVerificationAtRuntime, self);
+      status = ClassStatus::kRetryVerificationAtRuntime;
     } else {
-      mirror::Class::SetStatus(klass, ClassStatus::kVerifiedNeedsAccessChecks, self);
+      DCHECK_EQ(verifier_failure, verifier::FailureKind::kAccessChecksFailure);
+      status = ClassStatus::kVerifiedNeedsAccessChecks;
     }
+    if (status == ClassStatus::kRetryVerificationAtRuntime) {
+      // Record the failure kind in the top two bits of the class flags, see the
+      // `if (klass->ShouldVerifyAtRuntime())` code path above.
+      DCHECK_EQ(klass->GetClassFlags() >> mirror::kClassFlagsAOTReVerifyFailureKindShift, 0u);
+      static_assert(verifier::FailureKind::kLast == verifier::FailureKind::kHardFailure);
+      static constexpr size_t kBitsNeeded = MinimumBitsToStore(
+          static_cast<uint32_t>(verifier::FailureKind::kLast) - 1u);
+      static_assert(
+          mirror::kClassFlagsAOTReVerifyFailureKindShift + kBitsNeeded <= BitSizeOf<uint32_t>());
+      DCHECK_LE(enum_cast<uint32_t>(verifier_failure), MaxInt<uint32_t>(kBitsNeeded));
+      klass->AddRemoveClassFlags(
+          enum_cast<uint32_t>(verifier_failure) << mirror::kClassFlagsAOTReVerifyFailureKindShift);
+    }
+    mirror::Class::SetStatus(klass, status, self);
     // Notify the compiler about the verification status, in case the class
     // was verified implicitly (eg super class of a compiled class). When the
     // compiler unloads dex file after compilation, we still want to keep
@@ -5681,10 +5703,15 @@ void ClassLinker::ResolveMethodExceptionHandlerTypes(ArtMethod* method) {
     return;  // nothing to process
   }
   const uint8_t* handlers_ptr = accessor.GetCatchHandlerData(0);
+  const dex::CodeItem* code_item = method->GetCodeItem();
   CHECK(method->GetDexFile()->IsInDataSection(handlers_ptr))
       << method->PrettyMethod()
       << "@" << method->GetDexFile()->GetLocation()
-      << "@" << reinterpret_cast<const void*>(handlers_ptr);
+      << " DataSection=" << reinterpret_cast<const void*>(method->GetDexFile()->DataBegin())
+      << "+" << method->GetDexFile()->DataSize()
+      << " handlers_ptr=" << reinterpret_cast<const void*>(handlers_ptr)
+      << " code_item=" << reinterpret_cast<const void*>(code_item)
+      << " is_copied=" << method->IsCopied();
 
   uint32_t handlers_size = DecodeUnsignedLeb128(&handlers_ptr);
   for (uint32_t idx = 0; idx < handlers_size; idx++) {

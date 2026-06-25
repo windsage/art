@@ -42,6 +42,7 @@
 #include "android-base/file.h"
 #include "android-base/logging.h"
 #include "android-base/properties.h"
+#include "art/perfetto_hprof/proto/heap_graph.pbzero.h"
 #include "art_method-inl.h"
 #include "base/fast_exit.h"
 #include "base/systrace.h"
@@ -58,10 +59,8 @@
 #include "perfetto/ext/profiling/smaps.h"
 #include "perfetto/profiling/parse_smaps.h"
 #include "perfetto/protozero/packed_repeated_fields.h"
-#include "perfetto/protozero/scattered_heap_buffer.h"
 #include "perfetto/trace/interned_data/interned_data.pbzero.h"
 #include "perfetto/trace/profiling/art_process_metadata.pbzero.h"
-#include "perfetto/trace/profiling/heap_graph.pbzero.h"
 #include "perfetto/trace/profiling/profile_common.pbzero.h"
 #include "perfetto/trace/profiling/smaps.pbzero.h"
 #include "perfetto/tracing.h"
@@ -246,6 +245,8 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
       std::string name = (*it).ToStdString();
       ignored_types_.emplace_back(art::InversePrettyDescriptor(name));
     }
+    min_java_heap_size_kb_ = cfg->min_java_heap_size_kb();
+    dump_oome_callstack_ = cfg->dump_oome_callstack();
     // This tracing session ID matches the requesting tracing session ID, so we know heapprofd
     // has verified it targets this process.
     enabled_ = !IsOome() || (IsOomeHeapDumpAllowed(*args.config) && IsOomeDumpEnabled(*cfg.get()));
@@ -255,8 +256,12 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
 
   const std::optional<std::string>& smaps_config_pb() { return smaps_config_pb_; }
 
+  bool dump_oome_callstack() { return dump_oome_callstack_; }
+
   // Per-DataSource enable bit. Invoked by the ::Trace method.
   bool enabled() { return enabled_; }
+
+  uint32_t min_java_heap_size_kb() const { return min_java_heap_size_kb_; }
 
   void OnStart(const StartArgs&) override {
     art::MutexLock lk(art_thread(), GetStateMutex());
@@ -336,6 +341,8 @@ class JavaHprofDataSource : public perfetto::DataSource<JavaHprofDataSource> {
   bool dump_legacy_smaps_ = false;
   std::optional<std::string> smaps_config_pb_;
   std::vector<std::string> ignored_types_;
+  uint32_t min_java_heap_size_kb_ = 0;
+  bool dump_oome_callstack_ = false;
 
   art::Mutex finish_mutex_{"perfetto_hprof_ds_mutex", art::LockLevel::kGenericBottomLock};
   bool is_finished_ = false;
@@ -390,7 +397,7 @@ class Writer {
     return !heap_graph_ || ctx_->written() - last_written_ > kPacketSizeThreshold;
   }
 
-  perfetto::protos::pbzero::HeapGraph* GetHeapGraph() {
+  com::android::art::tracing::pbzero::HeapGraph* GetHeapGraph() {
     if (will_create_new_packet()) {
       CreateNewHeapGraph();
     }
@@ -422,7 +429,9 @@ class Writer {
 
     trace_packet_ = ctx_->NewTracePacket();
     trace_packet_->set_timestamp(timestamp_);
-    heap_graph_ = trace_packet_->set_heap_graph();
+    heap_graph_ = static_cast<com::android::art::tracing::pbzero::ArtHeapGraphTracePacket*>(
+                      trace_packet_.get())
+                      ->set_heap_graph();
     heap_graph_->set_pid(pid_);
     heap_graph_->set_index(index_++);
 
@@ -437,7 +446,7 @@ class Writer {
 
   perfetto::DataSource<JavaHprofDataSource>::TraceContext::TracePacketHandle
       trace_packet_;
-  perfetto::protos::pbzero::HeapGraph* heap_graph_ = nullptr;
+  com::android::art::tracing::pbzero::HeapGraph* heap_graph_ = nullptr;
 
   uint64_t index_ = 0;
 };
@@ -460,9 +469,11 @@ class ReferredObjectsFinder {
     art::mirror::Object* ref = obj->GetFieldObject<art::mirror::Object>(offset);
     art::ArtField* field;
     if (is_static) {
-      field = art::ArtField::FindStaticFieldWithOffset(obj->AsClass(), offset.Uint32Value());
+      field = art::ArtField::FindStaticFieldWithOffset(
+          obj->AsClass(), offset.Uint32Value()).second;
     } else {
-      field = art::ArtField::FindInstanceFieldWithOffset(obj->GetClass(), offset.Uint32Value());
+      field = art::ArtField::FindInstanceFieldWithOffset(
+          obj->GetClass(), offset.Uint32Value()).second;
     }
     std::string field_name = "";
     if (field != nullptr && emit_field_ids_) {
@@ -500,8 +511,8 @@ class RootFinder : public art::SingleRootVisitor {
   std::map<art::RootType, std::vector<art::mirror::Object*>>* root_objects_;
 };
 
-perfetto::protos::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type) {
-  using perfetto::protos::pbzero::HeapGraphRoot;
+com::android::art::tracing::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type) {
+  using com::android::art::tracing::pbzero::HeapGraphRoot;
   switch (art_type) {
     case art::kRootUnknown:
       return HeapGraphRoot::ROOT_UNKNOWN;
@@ -536,8 +547,8 @@ perfetto::protos::pbzero::HeapGraphRoot::Type ToProtoType(art::RootType art_type
   }
 }
 
-perfetto::protos::pbzero::HeapGraphType::Kind ProtoClassKind(uint32_t class_flags) {
-  using perfetto::protos::pbzero::HeapGraphType;
+com::android::art::tracing::pbzero::HeapGraphType::Kind ProtoClassKind(uint32_t class_flags) {
+  using com::android::art::tracing::pbzero::HeapGraphType;
   class_flags &= ~art::mirror::kClassFlagPerfettoIgnoredFlags;
   switch (class_flags) {
     case art::mirror::kClassFlagNormal:
@@ -711,8 +722,15 @@ class HeapGraphDumper {
         reference_object_ids_(std::make_unique<protozero::PackedVarInt>()) {}
 
   // Dumps a heap graph from `*runtime` and writes it to `writer`.
-  void Dump(art::Runtime* runtime, Writer& writer) REQUIRES(art::Locks::mutator_lock_) {
-    writer.GetHeapGraph()->set_heap_bytes_allocated(runtime->GetHeap()->GetBytesAllocated());
+  void Dump(art::Runtime* runtime, Writer& writer, uint32_t min_java_heap_size_kb)
+      REQUIRES(art::Locks::mutator_lock_) {
+    uint64_t heap_bytes = runtime->GetHeap()->GetBytesAllocated();
+    writer.GetHeapGraph()->set_heap_bytes_allocated(heap_bytes);
+
+    if (min_java_heap_size_kb > 0 &&
+        heap_bytes < static_cast<uint64_t>(min_java_heap_size_kb) * 1024) {
+      return;
+    }
 
     DumpRootObjects(runtime, writer);
 
@@ -737,7 +755,8 @@ class HeapGraphDumper {
     for (const auto& p : root_objects) {
       const art::RootType root_type = p.first;
       const std::vector<art::mirror::Object*>& children = p.second;
-      perfetto::protos::pbzero::HeapGraphRoot* root_proto = writer.GetHeapGraph()->add_roots();
+      com::android::art::tracing::pbzero::HeapGraphRoot* root_proto =
+          writer.GetHeapGraph()->add_roots();
       root_proto->set_root_type(ToProtoType(root_type));
       for (art::mirror::Object* obj : children) {
         if (writer.will_create_new_packet()) {
@@ -806,7 +825,8 @@ class HeapGraphDumper {
     auto class_id = FindOrAppend(&interned_classes_, class_ptr);
 
     uint64_t object_id = GetObjectId(obj);
-    perfetto::protos::pbzero::HeapGraphObject* object_proto = writer.GetHeapGraph()->add_objects();
+    com::android::art::tracing::pbzero::HeapGraphObject* object_proto =
+        writer.GetHeapGraph()->add_objects();
     if (prev_object_id_ && prev_object_id_ < object_id) {
       object_proto->set_id_delta(object_id - prev_object_id_);
     } else {
@@ -822,15 +842,15 @@ class HeapGraphDumper {
 
     const art::gc::Heap* heap = art::Runtime::Current()->GetHeap();
     const auto* space = heap->FindContinuousSpaceFromObject(obj, /*fail_ok=*/true);
-    auto heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_APP;
+    auto heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_APP;
     if (space != nullptr) {
       if (space->IsZygoteSpace()) {
-        heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
+        heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
       } else if (space->IsImageSpace() && heap->ObjectIsInBootImageSpace(obj)) {
-        heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_BOOT_IMAGE;
+        heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_BOOT_IMAGE;
       }
     } else if (heap->IsZygoteLargeObject(obj)) {
-      heap_type = perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
+      heap_type = com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_ZYGOTE;
     }
     if (heap_type != prev_heap_type_) {
       object_proto->set_heap_type_delta(heap_type);
@@ -847,7 +867,8 @@ class HeapGraphDumper {
   // Writes `*klass` into `writer`.
   void WriteClass(art::mirror::Class* klass, Writer& writer)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
-    perfetto::protos::pbzero::HeapGraphType* type_proto = writer.GetHeapGraph()->add_types();
+    com::android::art::tracing::pbzero::HeapGraphType* type_proto =
+        writer.GetHeapGraph()->add_types();
     type_proto->set_id(FindOrAppend(&interned_classes_, reinterpret_cast<uintptr_t>(klass)));
     type_proto->set_class_name(PrettyType(klass));
     type_proto->set_location_id(FindOrAppend(&interned_locations_, klass->GetLocation()));
@@ -860,7 +881,8 @@ class HeapGraphDumper {
     }
     ForInstanceReferenceField(
         klass, [klass, this](art::MemberOffset offset) NO_THREAD_SAFETY_ANALYSIS {
-          auto art_field = art::ArtField::FindInstanceFieldWithOffset(klass, offset.Uint32Value());
+          auto art_field = art::ArtField::FindInstanceFieldWithOffset(
+              klass, offset.Uint32Value()).second;
           reference_field_ids_->Append(
               FindOrAppend(&interned_fields_, art_field->PrettyField(true)));
         });
@@ -872,7 +894,8 @@ class HeapGraphDumper {
   uintptr_t WriteSyntheticClassFromObj(art::mirror::Object* obj, Writer& writer)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     CHECK(obj->IsClass());
-    perfetto::protos::pbzero::HeapGraphType* type_proto = writer.GetHeapGraph()->add_types();
+    com::android::art::tracing::pbzero::HeapGraphType* type_proto =
+        writer.GetHeapGraph()->add_types();
     // All pointers are at least multiples of two, so this way we can make sure
     // we are not colliding with a real class.
     uintptr_t class_ptr = reinterpret_cast<uintptr_t>(obj) | 1;
@@ -886,7 +909,7 @@ class HeapGraphDumper {
   // Fills `*object_proto` with all the references held by `*obj` (an object of type `*klass`).
   void FillReferences(art::mirror::Object* obj,
                       art::mirror::Class* klass,
-                      perfetto::protos::pbzero::HeapGraphObject* object_proto)
+                      com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     const uint32_t klass_flags =
         klass->GetClassFlags() & ~art::mirror::kClassFlagPerfettoIgnoredFlags;
@@ -946,7 +969,7 @@ class HeapGraphDumper {
   // `*klass`).
   void FillRuntimeInternalObjects(art::mirror::Object* obj,
                                   art::mirror::Class* klass,
-                                  perfetto::protos::pbzero::HeapGraphObject* object_proto)
+                                  com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     if (obj->IsClass()) {
       return;
@@ -1019,8 +1042,8 @@ class HeapGraphDumper {
 
   void FillBitmapFieldValues(art::mirror::Object* obj,
                              art::mirror::Class* cls,
-                             perfetto::protos::pbzero::HeapGraphObject* object_proto) const
-      REQUIRES_SHARED(art::Locks::mutator_lock_) {
+                             com::android::art::tracing::pbzero::HeapGraphObject* object_proto)
+      const REQUIRES_SHARED(art::Locks::mutator_lock_) {
     art::ArtField* id_field = cls->FindDeclaredInstanceField(
         "mId", art::Primitive::Descriptor(art::Primitive::kPrimLong));
     if (id_field) {
@@ -1045,7 +1068,7 @@ class HeapGraphDumper {
   // (an object of type `*klass`).
   void FillFieldValues(art::mirror::Object* obj,
                        art::mirror::Class* klass,
-                       perfetto::protos::pbzero::HeapGraphObject* object_proto) const
+                       com::android::art::tracing::pbzero::HeapGraphObject* object_proto) const
       REQUIRES_SHARED(art::Locks::mutator_lock_) {
     if (obj->IsClass() || klass->IsClassClass()) {
       return;
@@ -1107,8 +1130,8 @@ class HeapGraphDumper {
   // Id of the previous object that was dumped. Used for delta encoding.
   uint64_t prev_object_id_ = 0;
   // Heap type of the previous object that was dumped. Used for delta encoding.
-  perfetto::protos::pbzero::HeapGraphObject::HeapType prev_heap_type_ =
-      perfetto::protos::pbzero::HeapGraphObject::HEAP_TYPE_UNKNOWN;
+  com::android::art::tracing::pbzero::HeapGraphObject::HeapType prev_heap_type_ =
+      com::android::art::tracing::pbzero::HeapGraphObject::HEAP_TYPE_UNKNOWN;
 };
 
 // waitpid with a timeout implemented by ~busy-waiting
@@ -1264,9 +1287,9 @@ void DumpJavaStack(art::Thread* thread, perfetto::protos::pbzero::JavaStack* jav
 void WriteHeapPackets(pid_t parent_pid,
                       uint64_t timestamp,
                       const std::optional<OutOfMemoryStats>& oome_stats = std::nullopt,
-                      const std::vector<uint8_t>& serialized_java_stack = {}) {
+                      art::Thread* self = nullptr) {
   JavaHprofDataSource::Trace(
-      [parent_pid, timestamp, oome_stats, serialized_java_stack](
+      [parent_pid, timestamp, oome_stats, self](
               JavaHprofDataSource::TraceContext ctx) {
             // This lambda is only called in the forked child. At this point there are
             // no other runtime threads and we have already acquired the mutator_lock_ pre-fork
@@ -1276,6 +1299,8 @@ void WriteHeapPackets(pid_t parent_pid,
             std::vector<std::string> ignored_types;
             bool dump_legacy_smaps;
             std::optional<std::string> smaps_config_pb;
+            uint32_t min_java_heap_size_kb = 0;
+            bool dump_oome_callstack = false;
             {
               auto ds = ctx.GetDataSourceLocked();
               if (!ds || !ds->enabled()) {
@@ -1286,10 +1311,13 @@ void WriteHeapPackets(pid_t parent_pid,
               ignored_types = ds->ignored_types();
               dump_legacy_smaps = ds->dump_legacy_smaps();
               smaps_config_pb = ds->smaps_config_pb();
+              min_java_heap_size_kb = ds->min_java_heap_size_kb();
+              dump_oome_callstack = ds->dump_oome_callstack();
             }
             art::ScopedTrace trace("ART heap dump for " + std::to_string(parent_pid));
             if (com::android::art::rw::flags::hprof_process_metadata()) {
               auto metadata_packet = ctx.NewTracePacket();
+              metadata_packet->set_timestamp(timestamp);
               auto* proc_metadata = metadata_packet->set_art_process_metadata();
               // This runs in the context of the forked process. Use the original process pid
               // and match what the heap graph writer does.
@@ -1306,11 +1334,10 @@ void WriteHeapPackets(pid_t parent_pid,
                 proc_metadata->set_oom_free_bytes_until_oom(oome_stats->free_bytes_until_oom);
                 proc_metadata->set_oom_error_msg(oome_stats->error_msg);
               }
-              if (!serialized_java_stack.empty()) {
-                proc_metadata->AppendBytes(
-                    perfetto::protos::pbzero::ArtProcessMetadata::kOomThreadJavaStackFieldNumber,
-                    serialized_java_stack.data(),
-                    serialized_java_stack.size());
+              if (self != nullptr && dump_oome_callstack) {
+                perfetto::protos::pbzero::JavaStack* java_stack =
+                    proc_metadata->set_oom_thread_java_stack();
+                DumpJavaStack(self, java_stack);
               }
             }
 
@@ -1324,7 +1351,7 @@ void WriteHeapPackets(pid_t parent_pid,
             Writer writer(parent_pid, &ctx, timestamp);
             HeapGraphDumper dumper(ignored_types);
 
-            dumper.Dump(art::Runtime::Current(), writer);
+            dumper.Dump(art::Runtime::Current(), writer, min_java_heap_size_kb);
 
             writer.Finalize();
             ctx.Flush([] {
@@ -1471,13 +1498,7 @@ void DumpPerfettoOutOfMemory(art::Thread* self,
       // We should wait for a limited amount of time and still flush to established sessions.
       TimedWaitForDataSource(self, 1000);
       if (g_oome_sessions_started > 0) {
-        std::vector<uint8_t> serialized_java_stack;
-        if (com::android::art::rw::flags::hprof_oome_thread_dump()) {
-          protozero::HeapBuffered<perfetto::protos::pbzero::JavaStack> java_stack;
-          DumpJavaStack(self, java_stack.get());
-          serialized_java_stack = java_stack.SerializeAsArray();
-        }
-        WriteHeapPackets(dumped_pid, timestamp, oome_stats, serialized_java_stack);
+        WriteHeapPackets(dumped_pid, timestamp, oome_stats, self);
         LOG(INFO) << "OOME hprof complete for " << dumped_pid << ", written to "
                   << g_oome_sessions_started << "/" << session_cnt << " sessions";
       } else {

@@ -214,6 +214,7 @@ public abstract class Dexopter<DexInfoType extends DetailedDexInfo> {
 
                 DexoptOptions dexoptOptions =
                         getDexoptOptions(dexInfo, isProfileGuidedCompilerFilter);
+                session.setUseCompOS(dexoptOptions.useCompOS);
 
                 for (Abi abi : allAbis) {
                     @DexoptResult.DexoptResultStatus int status = DexoptResult.DEXOPT_SKIPPED;
@@ -546,7 +547,7 @@ public abstract class Dexopter<DexInfoType extends DetailedDexInfo> {
     private boolean shouldUseCompOS() {
         return Flags.verifiedDexopt() && mPkgState.shouldVerifyCompilationArtifacts()
                 && isCompOsAllowed() && !ReasonMapping.BOOT_REASONS.contains(mParams.getReason())
-                && Utils.isVmSupported();
+                && Constants.isVmSupported();
     }
 
     private boolean isAlwaysDebuggable() {
@@ -800,6 +801,63 @@ public abstract class Dexopter<DexInfoType extends DetailedDexInfo> {
         for (ProfilePath profile : getCurProfiles(dexInfo)) {
             mInjector.getArtd().deleteProfile(profile);
         }
+    }
+
+    /**
+     * Verifies the signatures of the dexopt artifacts.
+     */
+    @NonNull
+    public final boolean verify() throws RemoteException {
+        if (!Flags.verifiedDexopt() || !mPkgState.shouldVerifyCompilationArtifacts()
+                || !isCompOsAllowed() || mInjector.isPreReboot()) {
+            return true;
+        }
+        boolean overallSucceeded = true;
+        boolean isInDalvikCache = isInDalvikCache();
+
+        for (DexInfoType dexInfo : getDexInfoList()) {
+            if (!verifyDexInfo(dexInfo, isInDalvikCache)) {
+                overallSucceeded = false;
+            }
+        }
+        return overallSucceeded;
+    }
+
+    private boolean verifyDexInfo(@NonNull DexInfoType dexInfo, boolean isInDalvikCache)
+            throws RemoteException {
+        if (!isDexoptable(dexInfo)) {
+            return true;
+        }
+
+        VerificationOptions verificationOptions = new VerificationOptions();
+        verificationOptions.targetSdkVersion = mPkg.getTargetSdkVersion();
+        verificationOptions.debuggable = mPkg.isDebuggable() || isAlwaysDebuggable();
+        verificationOptions.hiddenApiPolicyEnabled = isHiddenApiPolicyEnabled();
+
+        boolean succeeded = true;
+        for (Abi abi : getAllAbis(dexInfo)) {
+            try {
+                if (!verifyFile(dexInfo, abi.isa(), isInDalvikCache, verificationOptions)) {
+                    succeeded = false;
+                }
+            } catch (ServiceSpecificException e) {
+                mLogger.e(String.format("Failed to verify [packageName = %s, dexPath = %s, "
+                                          + "isa = %s]",
+                                  mPkgState.getPackageName(), dexInfo.dexPath(), abi.isa()),
+                        e);
+                succeeded = false;
+            }
+        }
+        return succeeded;
+    }
+
+    private boolean verifyFile(@NonNull DexInfoType dexInfo, @NonNull String isa,
+            boolean isInDalvikCache, @NonNull VerificationOptions verificationOptions)
+            throws RemoteException {
+        ArtifactsPath artifactsPath =
+                AidlUtils.buildArtifactsPathAsInput(dexInfo.dexPath(), isa, isInDalvikCache);
+        return mInjector.getArtd().verifyDexoptArtifacts(artifactsPath, dexInfo.dexPath(), isa,
+                dexInfo.classLoaderContext(), verificationOptions);
     }
 
     // Methods to be implemented by child classes.

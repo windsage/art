@@ -43,6 +43,8 @@
 #include "dex/utf-inl.h"
 #include "fault_handler.h"
 #include "gc/accounting/card_table-inl.h"
+#include "gc/heap.h"
+#include "read_barrier-inl.h"
 #include "gc_root.h"
 #include "handle_scope.h"
 #include "hidden_api.h"
@@ -280,6 +282,68 @@ static inline T GetPrimitiveFieldValue(
     return bit_cast<jdouble>(val);
   } else {
     static_assert(std::is_same_v<T, void>, "Invalid type for GetPrimitiveFieldValue");
+    UNREACHABLE();
+  }
+}
+
+// Fast-path helper to write primitive values directly to an object at the
+// specified offset, bypassing the slow DecodeArtField lookup.
+// We handle both volatile and non-volatile writes based on the is_volatile tag.
+template <typename T>
+ALWAYS_INLINE
+static inline void SetPrimitiveFieldValue(
+    ObjPtr<mirror::Object> o, MemberOffset offset, T value, bool is_volatile)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  if constexpr (std::is_same_v<T, jboolean>) {
+    if (is_volatile) {
+      o->SetFieldBooleanVolatile<false>(offset, value);
+    } else {
+      o->SetFieldBoolean<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jbyte>) {
+    if (is_volatile) {
+      o->SetFieldByteVolatile<false>(offset, value);
+    } else {
+      o->SetFieldByte<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jchar>) {
+    if (is_volatile) {
+      o->SetFieldCharVolatile<false>(offset, value);
+    } else {
+      o->SetFieldChar<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jshort>) {
+    if (is_volatile) {
+      o->SetFieldShortVolatile<false>(offset, value);
+    } else {
+      o->SetFieldShort<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jint>) {
+    if (is_volatile) {
+      o->SetField32Volatile<false>(offset, value);
+    } else {
+      o->SetField32<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jlong>) {
+    if (is_volatile) {
+      o->SetField64Volatile<false>(offset, value);
+    } else {
+      o->SetField64<false>(offset, value);
+    }
+  } else if constexpr (std::is_same_v<T, jfloat>) {
+    if (is_volatile) {
+      o->SetField32Volatile<false>(offset, bit_cast<int32_t>(value));
+    } else {
+      o->SetField32<false>(offset, bit_cast<int32_t>(value));
+    }
+  } else if constexpr (std::is_same_v<T, jdouble>) {
+    if (is_volatile) {
+      o->SetField64Volatile<false>(offset, bit_cast<int64_t>(value));
+    } else {
+      o->SetField64<false>(offset, bit_cast<int64_t>(value));
+    }
+  } else {
+    static_assert(std::is_same_v<T, void>, "Invalid type for SetPrimitiveFieldValue");
     UNREACHABLE();
   }
 }
@@ -634,13 +698,43 @@ std::pair<ObjPtr<mirror::Class>, ArtField*> FindFieldJNI(const ScopedObjectAcces
 }
 
 
-jfieldID EncodeArtFieldInternal([[maybe_unused]] ObjPtr<mirror::Class> declaring_class,
-                                ArtField* field) {
+namespace jni {
+bool CanEncodeAsDirectFieldPointer(ObjPtr<mirror::Class> declaring_class, ArtField* field) {
+  if (field == nullptr) {
+    return false;
+  }
+  if (field->IsStatic() &&
+      !Runtime::Current()->GetHeap()->ObjectMayMove(declaring_class)) {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(declaring_class.Ptr()) +
+                     field->GetOffset().Uint32Value();
+    return (addr & (kDirectPointerTag | kVolatilePointerTag)) == 0;
+  }
+  return false;
+}
+}  // namespace jni
+
+jfieldID EncodeArtFieldInternal(ObjPtr<mirror::Class> declaring_class, ArtField* field) {
   if (!com::android::art::rw::flags::jfield_id_change()) {
     return reinterpret_cast<jfieldID>(field);
   }
   if (field == nullptr) {
     return nullptr;
+  }
+  // Direct Pointer Fast Path Encoding:
+  // We can only directly encode the pointer if:
+  // 1. The field is static (instance fields still use offset-based IDs).
+  // 2. The declaring class is guaranteed non-moving (so the physical address is stable).
+  // 3. The address does not overlap with tag bits, meaning we can safely tag it with
+  //    `kDirectPointerTag` and `kVolatilePointerTag` without losing address information.
+  if (jni::CanEncodeAsDirectFieldPointer(declaring_class, field)) {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(declaring_class.Ptr()) +
+                     field->GetOffset().Uint32Value();
+    uintptr_t encoded = addr | jni::kDirectPointerTag;
+    // Tag volatile fields so JNI fast path accessors know to use atomic acquire/release.
+    if (field->IsVolatile()) {
+      encoded |= jni::kVolatilePointerTag;
+    }
+    return reinterpret_cast<jfieldID>(encoded);
   }
   if (!field->IsStatic()) {
     return jni::EncodeOffsetId(field->GetOffset().Uint32Value(), field->IsVolatile());
@@ -649,17 +743,70 @@ jfieldID EncodeArtFieldInternal([[maybe_unused]] ObjPtr<mirror::Class> declaring
       &field->GetDexFile()->GetFieldId(field->GetDexFieldIndex())));
 }
 
+// Helper to recursively search the class hierarchy (superclass and interfaces)
+// to find the Class object that contains the memory address represented by the direct pointer.
+static ObjPtr<mirror::Class> FindClassContainingPointer(ObjPtr<mirror::Class> klass, uintptr_t ptr)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  if (klass == nullptr) {
+    return nullptr;
+  }
+  uintptr_t c_start = reinterpret_cast<uintptr_t>(klass.Ptr());
+  uintptr_t c_end = c_start + klass->SizeOf();
+  if (ptr >= c_start && ptr < c_end) {
+    return klass;
+  }
+  // Search superclass
+  ObjPtr<mirror::Class> super = klass->GetSuperClass();
+  ObjPtr<mirror::Class> found = FindClassContainingPointer(super, ptr);
+  if (found != nullptr) {
+    return found;
+  }
+  // Search interfaces
+  for (uint32_t i = 0, num_interfaces = klass->NumDirectInterfaces(); i != num_interfaces; ++i) {
+    ObjPtr<mirror::Class> interface = klass->GetDirectInterface(i);
+    found = FindClassContainingPointer(interface, ptr);
+    if (found != nullptr) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
 std::pair<ObjPtr<mirror::Class>, ArtField*> DecodeArtFieldInternal(
     jfieldID fid, ObjPtr<mirror::Class> klass) {
   if (!com::android::art::rw::flags::jfield_id_change()) {
     ArtField* field = reinterpret_cast<ArtField*>(fid);
     return std::make_pair(field->GetDeclaringClassDeprecated(), field);
   }
+
+  // Direct Pointer Decoding:
+  // If the ID is a direct pointer, we must recover the declaring class and the ArtField pointer.
+  // 1. Clear the tags to get the raw physical address.
+  // 2. Search the class hierarchy to find which class object contains this address.
+  // 3. Calculate the offset of the address relative to the start of the class object.
+  // 4. Find the ArtField in the class that matches this static offset.
+  if (jni::IsDirectFieldPointer(fid)) {
+    uintptr_t fid_val = jni::DecodeDirectFieldPointer(fid);
+    ObjPtr<mirror::Class> c = FindClassContainingPointer(klass, fid_val);
+    if (c == nullptr) {
+      LOG(FATAL) << "Direct field pointer " << reinterpret_cast<void*>(fid)
+                 << " not found in hierarchy of class "
+                 << klass->PrettyClass();
+    }
+    uintptr_t c_start = reinterpret_cast<uintptr_t>(c.Ptr());
+    uint32_t offset = fid_val - c_start;
+    auto [cls, f] = ArtField::FindStaticFieldWithOffset<true>(c, offset);
+    if (f == nullptr) {
+      LOG(FATAL) << "Found class containing pointer but no field at offset " << offset;
+    }
+    DCHECK_EQ(cls, c);
+    return std::make_pair(c, f);
+  }
+
   if (jni::IsOffsetId(fid)) {
     CHECK_NE(klass, nullptr) << "DecodeArtFieldInternal should have a class";
     uint32_t offset = jni::DecodeOffsetId(fid);
-    ArtField* f = ArtField::FindInstanceFieldWithOffset(klass, offset);
-    return std::make_pair(klass, f);
+    return ArtField::FindInstanceFieldWithOffset(klass, offset);
   }
   ScopedAssertNoThreadSuspension sants("DecodeArtField");
   dex::FieldId* field_id = reinterpret_cast<dex::FieldId*>(fid);
@@ -671,9 +818,8 @@ std::pair<ObjPtr<mirror::Class>, ArtField*> DecodeArtFieldInternal(
   const DexFile& dex_file = *dex_cache->GetDexFile();
   ObjPtr<mirror::Class> resolved_klass = class_linker->LookupResolvedType(
       field_id->class_idx_, dex_cache, dex_cache->GetClassLoader());
-  std::string_view name = dex_file.GetFieldNameView(*field_id);
-  std::string_view type = dex_file.GetFieldTypeDescriptorView(*field_id);
-  return std::make_pair(resolved_klass, resolved_klass->FindDeclaredField(name, type));
+  uint32_t field_idx = dex_file.GetIndexForFieldId(*field_id);
+  return resolved_klass->FindField(dex_cache, field_idx);
 }
 
 int ThrowNewException(JNIEnv* env, jclass exception_class, const char* msg, jobject cause)
@@ -1711,6 +1857,35 @@ class JNI {
     }
     CHECK_NON_NULL_ARGUMENT(fid);
     ScopedObjectAccess soa(env);
+    // Direct Pointer Fast Path for Static Object Fields:
+    // Static object fields in ART are stored as 32-bit compressed references
+    // (mirror::CompressedReference<mirror::Object>).
+    // If the ID is a tagged direct pointer and there are no read listeners,
+    // we can directly read the compressed reference.
+    if (jni::IsDirectFieldPointer(fid) &&
+        !Runtime::Current()->GetInstrumentation()->HasFieldReadListeners()) {
+      uintptr_t fid_val = jni::DecodeDirectFieldPointer(fid);
+      ObjPtr<mirror::Object> val;
+      // For volatile fields, we must load the 32-bit reference atomically with
+      // sequentially consistent semantics to prevent torn reads. We then apply the
+      // Baker read barrier on a temporary CompressedReference constructed from the loaded
+      // value. We cannot pass the actual field address to the read barrier directly
+      // because the read barrier might perform non-atomic dereferences.
+      if (jni::IsDirectFieldPointerVolatile(fid)) {
+        auto* raw_ptr = reinterpret_cast<uint32_t*>(fid_val);
+        std::atomic_ref<uint32_t> atomic_val(*raw_ptr);
+        uint32_t raw_val = atomic_val.load(std::memory_order_seq_cst);
+        mirror::CompressedReference<mirror::Object> ref =
+            mirror::CompressedReference<mirror::Object>::FromVRegValue(raw_val);
+        val = ReadBarrier::BarrierForRoot<mirror::Object>(&ref);
+      } else {
+        // For non-volatile fields, we directly run the read barrier on the field address.
+        mirror::CompressedReference<mirror::Object>* root =
+            reinterpret_cast<mirror::CompressedReference<mirror::Object>*>(fid_val);
+        val = ReadBarrier::BarrierForRoot<mirror::Object>(root);
+      }
+      return soa.AddLocalReference<jobject>(val);
+    }
     auto [cls, f] =
         jni::DecodeArtField<kEnableIndexIds>(fid, soa.Decode<mirror::Class>(java_class));
     NotifyGetField(cls, f, nullptr);
@@ -1722,6 +1897,18 @@ class JNI {
     CHECK_NON_NULL_ARGUMENT_RETURN_VOID(fid);
     ScopedObjectAccess soa(env);
     ObjPtr<mirror::Object> o = soa.Decode<mirror::Object>(java_object);
+    if (jni::IsOffsetId(fid) &&
+        !Runtime::Current()->GetInstrumentation()->HasFieldWriteListeners()) {
+      uint32_t offset = jni::DecodeOffsetId(fid);
+      bool is_volatile = jni::IsVolatileOffsetId(fid);
+      ObjPtr<mirror::Object> v = soa.Decode<mirror::Object>(java_value);
+      if (is_volatile) {
+        o->SetFieldObjectVolatile<false>(MemberOffset(offset), v);
+      } else {
+        o->SetFieldObject<false>(MemberOffset(offset), v);
+      }
+      return;
+    }
     auto pair = jni::DecodeArtField<kEnableIndexIds>(fid, o->GetClass());
     ObjPtr<mirror::Class> cls = pair.first;
     ArtField* f = pair.second;
@@ -1782,6 +1969,12 @@ class JNI {
       JNIEnv* env, jclass java_class, jfieldID fid, jobject java_value) {
     CHECK_NON_NULL_ARGUMENT_RETURN_VOID(fid);
     ScopedObjectAccess soa(env);
+    // Note: We do not optimize SetStaticObjectField with a direct pointer fast path.
+    // Setting a static reference field requires executing a GC write barrier
+    // (WriteBarrier::ForFieldWrite) which requires the declaring class object (cls).
+    // We cannot easily reconstruct the declaring class pointer from the direct
+    // pointer alone in the fast path without a slow lookup, so we keep this on
+    // the standard slow path.
     auto pair = jni::DecodeArtField<kEnableIndexIds>(
         fid, soa.Decode<mirror::Class>(java_class));
     ObjPtr<mirror::Class> cls = pair.first;
@@ -1816,6 +2009,25 @@ class JNI {
 #define GET_STATIC_PRIMITIVE_FIELD(fn, java_class) \
   CHECK_NON_NULL_ARGUMENT_RETURN_ZERO(fid); \
   ScopedObjectAccess soa(env); \
+  /* Direct Pointer Fast Path for Static Primitive Fields: */ \
+  /* If the field ID is a tagged direct pointer and there are no read listeners, */ \
+  /* we can bypass the slow DecodeArtField lookup and directly read from memory. */ \
+  /* For volatile fields, we perform an atomic load with sequentially consistent */ \
+  /* semantics. For non-volatile fields, we perform a relaxed atomic load to match */ \
+  /* Java memory semantics and prevent unsafe compiler optimizations. */ \
+  if (jni::IsDirectFieldPointer(fid) && \
+      !Runtime::Current()->GetInstrumentation()->HasFieldReadListeners()) { \
+    uintptr_t fid_val = jni::DecodeDirectFieldPointer(fid); \
+    using ReturnType = decltype(std::declval<ArtField*>()->Get ##fn ( \
+        std::declval<ObjPtr<mirror::Object>>())); \
+    auto* raw_ptr = reinterpret_cast<ReturnType*>(fid_val); \
+    std::atomic_ref<ReturnType> atomic_val(*raw_ptr); \
+    if (jni::IsDirectFieldPointerVolatile(fid)) { \
+      return atomic_val.load(std::memory_order_seq_cst); \
+    } else { \
+      return atomic_val.load(std::memory_order_relaxed); \
+    } \
+  } \
   auto pair = jni::DecodeArtField<kEnableIndexIds>( \
       fid, soa.Decode<mirror::Class>(java_class)); \
   ObjPtr<mirror::Class> cls = pair.first; \
@@ -1828,6 +2040,14 @@ class JNI {
   CHECK_NON_NULL_ARGUMENT_RETURN_VOID(fid); \
   ScopedObjectAccess soa(env); \
   ObjPtr<mirror::Object> o = soa.Decode<mirror::Object>(instance); \
+  if (jni::IsOffsetId(fid) && \
+      !Runtime::Current()->GetInstrumentation()->HasFieldWriteListeners()) { \
+    uint32_t offset = jni::DecodeOffsetId(fid); \
+    bool is_volatile = jni::IsVolatileOffsetId(fid); \
+    using FieldType = decltype(value); \
+    SetPrimitiveFieldValue<FieldType>(o, MemberOffset(offset), value, is_volatile); \
+    return; \
+  } \
   auto pair = jni::DecodeArtField<kEnableIndexIds>(fid, o->GetClass()); \
   ObjPtr<mirror::Class> cls = pair.first; \
   ArtField* f = pair.second; \
@@ -1867,6 +2087,25 @@ class JNI {
 #define SET_STATIC_PRIMITIVE_FIELD(fn, java_class, value) \
   CHECK_NON_NULL_ARGUMENT_RETURN_VOID(fid); \
   ScopedObjectAccess soa(env); \
+  /* Direct Pointer Fast Path for Static Primitive Fields: */ \
+  /* If the field ID is a tagged direct pointer and there are no write listeners, */ \
+  /* we can bypass the slow DecodeArtField lookup and directly write to memory. */ \
+  /* For volatile fields, we perform an atomic store with sequentially consistent */ \
+  /* semantics. For non-volatile fields, we perform a relaxed atomic store to match */ \
+  /* Java memory semantics and prevent unsafe compiler optimizations. */ \
+  if (jni::IsDirectFieldPointer(fid) && \
+      !Runtime::Current()->GetInstrumentation()->HasFieldWriteListeners()) { \
+    uintptr_t fid_val = jni::DecodeDirectFieldPointer(fid); \
+    using FieldType = decltype(value); \
+    auto* raw_ptr = reinterpret_cast<FieldType*>(fid_val); \
+    std::atomic_ref<FieldType> atomic_val(*raw_ptr); \
+    if (jni::IsDirectFieldPointerVolatile(fid)) { \
+      atomic_val.store(value, std::memory_order_seq_cst); \
+    } else { \
+      atomic_val.store(value, std::memory_order_relaxed); \
+    } \
+    return; \
+  } \
   auto pair = jni::DecodeArtField<kEnableIndexIds>( \
       fid, soa.Decode<mirror::Class>(java_class)); \
   ObjPtr<mirror::Class> cls = pair.first; \

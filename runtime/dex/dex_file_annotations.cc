@@ -77,6 +77,14 @@ class ClassData {
                 klass->GetDexFile(),
                 klass->GetClassDef()) {}
 
+  ClassData(Handle<mirror::Class> klass,
+            const DexFile& dex_file,
+            const dex::ClassDef* class_def) REQUIRES_SHARED(Locks::mutator_lock_)
+      : ClassData(klass,    // klass
+                  nullptr,  // method
+                  dex_file,
+                  class_def) {}
+
   const DexFile& GetDexFile() const REQUIRES_SHARED(Locks::mutator_lock_) {
     return dex_file_;
   }
@@ -1781,7 +1789,7 @@ ObjPtr<mirror::Class> GetNestHost(Handle<mirror::Class> klass) {
   }
   ObjPtr<mirror::Object> obj = GetAnnotationValue(data,
                                                   annotation_item,
-                                                  "host",
+                                                  "value",
                                                   ScopedNullHandle<mirror::Class>(),
                                                   DexFile::kDexAnnotationType);
   if (obj == nullptr) {
@@ -1796,9 +1804,7 @@ ObjPtr<mirror::Class> GetNestHost(Handle<mirror::Class> klass) {
 }
 
 ObjPtr<mirror::ObjectArray<mirror::Class>> GetNestMembers(Handle<mirror::Class> klass) {
-  return GetAnnotationArrayValue<mirror::Class>(klass,
-                                                "Ldalvik/annotation/NestMembers;",
-                                                "classes");
+  return GetAnnotationArrayValue<mirror::Class>(klass, "Ldalvik/annotation/NestMembers;", "value");
 }
 
 ObjPtr<mirror::ObjectArray<mirror::Class>> GetPermittedSubclasses(Handle<mirror::Class> klass) {
@@ -2014,8 +2020,8 @@ static VisitorStatus VisitEncodedValue(const ClassData& klass,
   return status;
 }
 
-void VisitClassAnnotations(Handle<mirror::Class> klass, AnnotationVisitor* visitor) {
-  ClassData data(klass);
+static void VisitClassAnnotationsImpl(const ClassData& data, AnnotationVisitor* visitor)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
   const AnnotationSetItem* annotation_set = FindAnnotationSetForClass(data);
   if (annotation_set == nullptr) {
     return;
@@ -2058,6 +2064,19 @@ void VisitClassAnnotations(Handle<mirror::Class> klass, AnnotationVisitor* visit
       size--;
     }
   }
+}
+
+void VisitClassAnnotations(Handle<mirror::Class> klass, AnnotationVisitor* visitor) {
+  ClassData data(klass);
+  VisitClassAnnotationsImpl(data, visitor);
+}
+
+void VisitClassAnnotations(const DexFile& dex_file,
+                           const dex::ClassDef& class_def,
+                           Handle<mirror::Class> klass,
+                           AnnotationVisitor* visitor) {
+  ClassData data(klass, dex_file, &class_def);
+  VisitClassAnnotationsImpl(data, visitor);
 }
 
 }  // namespace annotations

@@ -77,7 +77,6 @@ static const bool kEnableRuntimeAppImage = true;
 #if defined(__ANDROID__)
 static const char* kDisableAppImageKeyword = "_disable_art_image_";
 #endif
-extern bool ReduceImmuneSpaceZramReads();
 
 const OatFile* OatFileManager::RegisterOatFile(std::unique_ptr<const OatFile> oat_file,
                                                bool in_memory) {
@@ -186,7 +185,52 @@ std::vector<const OatFile*> OatFileManager::RegisterImageOatFiles(
   return oat_files;
 }
 
-bool OatFileManager::ShouldLoadAppImage(const OatFile& oat_file) const {
+static bool MaybeDexLocationOwnedByCurrentApp(std::string_view dex_location) {
+  Runtime* runtime = Runtime::Current();
+  AppInfo* app_info = runtime->GetAppInfo();
+
+  // Default to owned if AppInfo is not yet registered. This can happen at runtime startup or
+  // bootstrap, and we conservatively indicate ownership to avoid false negatives.
+  if (app_info == nullptr || !app_info->HasRegisteredAppInfo()) {
+    return true;
+  }
+
+  // Check AppInfo for explicitly known, owned dex locations. While registration typically
+  // happens *after* dex loads, we may get hits for new ClassLoader instances (re)loading dex.
+  AppInfo::CodeType code_type = app_info->GetRegisteredCodeType(dex_location);
+  if (code_type == AppInfo::CodeType::kPrimaryApk || code_type == AppInfo::CodeType::kSplitApk ||
+      code_type == AppInfo::CodeType::kSecondaryDex) {
+    return true;
+  }
+
+  // Fall back to path ownership if it is in the process data directory.
+  // This is needed for secondary dex files, which may be loaded before they are
+  // registered in AppInfo (registration happens *after* class loader creation).
+  // TODO(b/493255920): Handle the case where the app uses both DE (Device Protected)
+  // and CE (Credential Protected) storage, as GetProcessDataDirectory() only
+  // returns one of them.
+  const std::string& data_dir = runtime->GetProcessDataDirectory();
+  if (art::PathStartsWith(dex_location, data_dir)) {
+    return true;
+  }
+
+  // Fall back to primary APK directory ownership.
+  // This handles split APKs (including isolated splits) loaded dynamically after
+  // AppInfo has been registered. These splits are installed in the same directory
+  // as the primary APK but may not be registered in AppInfo at the time of loading
+  // (registration happens after ClassLoader creation).
+  std::optional<std::string> primary_apk_path = app_info->GetPrimaryApkPath();
+  if (primary_apk_path.has_value() && IsAbsoluteLocation(*primary_apk_path)) {
+    std::string primary_apk_dir = android::base::Dirname(*primary_apk_path);
+    if (art::PathStartsWith(dex_location, primary_apk_dir)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool OatFileManager::ShouldLoadAppImage(const OatFile& oat_file, const char* dex_location) const {
   Runtime* const runtime = Runtime::Current();
   if (!kEnableAppImage || runtime->IsJavaDebuggableAtInit()) {
     return false;
@@ -206,9 +250,20 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile& oat_file) const {
     return true;
   }
 
+  // Background starts are not as sensitive to latency, so bypass optional image loads to minimize
+  // the associated (dirty) memory cost from inflation.
   if (com::android::art::rw::flags::skip_background_optional_app_image() &&
       !runtime->MaybeInJankPerceptibleProcessState()) {
     VLOG(oat) << "Skipping optional app image load for background process";
+    return false;
+  }
+
+  // Non-owned images aren't generated from *client* profiles, and consequently they can often be
+  // suboptimal/bloated for client needs. Bypass optional images in such case to minimize the
+  // associated (dirty) memory cost from inflation.
+  if (com::android::art::rw::flags::skip_nonowned_optional_app_image() &&
+      !MaybeDexLocationOwnedByCurrentApp(dex_location)) {
+    VLOG(oat) << "Skipping optional app image load for non-owned dex: " << dex_location;
     return false;
   }
 
@@ -216,7 +271,6 @@ bool OatFileManager::ShouldLoadAppImage(const OatFile& oat_file) const {
 }
 
 // Wrapper for optional heuristic on picking out startup-optimized dex files for madvise.
-//   * If `madvise_dex_using_profile` is disabled, falls back to sequential madvise.
 //.  * If profile metadata hints are missing, falls back to sequential madvise.
 //   * If the target dex has been optimized with accurate startup profiles, the heuristic should
 //     *generally* pick out only those startup dex files to madvise.
@@ -230,7 +284,7 @@ static std::vector<size_t> SelectDexFilesToMadvise(
     std::iota(indices.begin(), indices.end(), 0);
     return indices;
   };
-  if (!com::android::art::rw::flags::madvise_dex_using_profile() || dex_files.empty()) {
+  if (dex_files.empty()) {
     return default_greedy_selection();
   }
 
@@ -358,7 +412,7 @@ std::vector<std::unique_ptr<const DexFile>> OatFileManager::OpenDexFilesFromOat(
       // We need to throw away the image space if we are debuggable but the oat-file source of the
       // image is not otherwise we might get classes with inlined methods or other such things.
       std::unique_ptr<gc::space::ImageSpace> image_space;
-      if (ShouldLoadAppImage(*oat_file)) {
+      if (ShouldLoadAppImage(*oat_file, dex_location)) {
         if (oat_file->IsExecutable()) {
           // App images generated by the compiler can only be used if the oat file
           // is executable.

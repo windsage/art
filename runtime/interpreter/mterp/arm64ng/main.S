@@ -80,14 +80,14 @@
 */
 
 /* single-purpose registers, given names for clarity */
-#define CFI_DEX  22 // DWARF register number of the register holding dex-pc (xPC).
+#define CFI_DEX  NTERP_DEX_PC_REG // DWARF register number of the register holding dex-pc (xPC).
 #define CFI_TMP  0  // DWARF register number of the first argument register (r0).
 #define xPC      x22
 #define xINST    x23
 #define wINST    w23
 #define xIBASE   x24
 #define xREFS    x25
-#define CFI_REFS 25
+#define CFI_REFS NTERP_REFS_REG
 #define xCACHE   x26
 #define xDEXFILE x27
 #define wDEXFILE w27  // Used for loading heap references to retrieve the `DexFile` pointer.
@@ -97,6 +97,14 @@
 #define ip2      x17
 #define wip      w16
 #define wip2     w17
+
+#if NTERP_DEX_PC_REG != 22
+#error "NTERP_DEX_PC_REG should match xPC."
+#endif
+
+#if NTERP_REFS_REG != 25
+#error "NTERP_REFS_REG should match xREFS."
+#endif
 
 // To avoid putting ifdefs arond the use of wMR, make sure it's defined.
 // IsNterpSupported returns false for configurations that don't have wMR (typically CMS).
@@ -180,9 +188,11 @@
 .endm
 
 /*
- * Insert the instruction's opcode field into the xIBASE register.
+ * Prepare the opcode dispatch so that GOTO_OPCODE can jump to the correct opcode handler. See
+ * nterp.h for more details.
  */
 .macro PREPARE_OPCODE_DISPATCH
+    // Insert the instruction's opcode field into the xIBASE register.
     bfi     xIBASE, xINST, #NTERP_HANDLER_SIZE_LOG2, #8
 .endm
 
@@ -191,6 +201,7 @@
  */
 
 .macro GOTO_OPCODE
+    // Branch to the handler address loaded by PREPARE_OPCODE_DISPATCH.
     br      xIBASE
 .endm
 
@@ -289,6 +300,16 @@
 %   pass
 .endm
 
+// Does not create global symbols, so branches to these local symbols can be resolved by the
+// assembler without emitting relocations.
+.macro LOCAL_NAME_START name
+    .type \name, #function
+    /* Cache alignment for function entry */
+    .balign 16
+\name:
+%   pass
+.endm
+
 .macro NAME_END name
   SIZE \name
 .endm
@@ -297,9 +318,9 @@
 // (we're not holding references there), but there is no
 // kDontSave runtime method. So just use the kSaveRefsOnly runtime method.
 .macro NTERP_TRAMPOLINE name, helper
-  ENTRY \name
+  LOCAL_ENTRY \name
     SETUP_SAVE_REFS_ONLY_FRAME
-    bl \helper
+    CALL_SYMBOL \helper
     RESTORE_SAVE_REFS_ONLY_FRAME
     REFRESH_MARKING_REGISTER
     ldr xIP0, [xSELF, # THREAD_EXCEPTION_OFFSET]   // Get exception field.
@@ -370,7 +391,7 @@
     tst wip, #THREAD_SUSPEND_OR_CHECKPOINT_REQUEST
     b.eq \continue_label
     EXPORT_PC
-    bl    art_quick_test_suspend
+    CALL_SYMBOL art_quick_test_suspend
 .endm
 
 // Setup the stack to start executing the method. Expects:
@@ -736,7 +757,7 @@
 #error Unexpected offsets, cannot use LDP.
 #endif
    ldp ${code_item}, ${entrypoint}, [x0, #ART_METHOD_DATA_OFFSET_64]
-   adr ip, ExecuteNterpImpl
+   adr ip, .LExecuteNterpImpl
    cmp ${entrypoint}, ip
    b.ne ${call_compiled_code}
 
@@ -861,7 +882,7 @@
      stp x0, x1, [sp, #-16]!
      ldr x0, [sp, #16]
      mov x1, xPC
-     bl NterpGetShortyFromInvokeCustom
+     CALL_SYMBOL NterpGetShortyFromInvokeCustom
      mov xSHORTY, x0
      mov wSHORTY_LEN, w1
      ldp x0, x1, [sp], #16
@@ -1017,9 +1038,9 @@
 %  invoke_code_units = 4 if is_polymorphic else 3
    FETCH_ADVANCE_INST ${invoke_code_units}
 %  if is_polymorphic:
-     bl art_quick_invoke_polymorphic
+     CALL_SYMBOL art_quick_invoke_polymorphic
 %  elif is_custom:
-     bl art_quick_invoke_custom
+     CALL_SYMBOL art_quick_invoke_custom
 %  else:
      blr lr
    PREPARE_OPCODE_DISPATCH
@@ -1141,7 +1162,7 @@
      stp x0, x1, [sp, #-16]!
      ldr x0, [sp, #16]
      mov x1, xPC
-     bl NterpGetShortyFromInvokeCustom
+     CALL_SYMBOL NterpGetShortyFromInvokeCustom
      mov xSHORTY, x0
      mov wSHORTY_LEN, w1
      ldp x0, x1, [sp], #16
@@ -1285,9 +1306,9 @@
 %  invoke_code_units = 4 if is_polymorphic else 3
    FETCH_ADVANCE_INST ${invoke_code_units}
 %  if is_polymorphic:
-     bl art_quick_invoke_polymorphic
+     CALL_SYMBOL art_quick_invoke_polymorphic
 %  elif is_custom:
-     bl art_quick_invoke_custom
+     CALL_SYMBOL art_quick_invoke_custom
 %  else:
      blr lr
    PREPARE_OPCODE_DISPATCH
@@ -1470,20 +1491,20 @@
     ldr wip2, [ip, #MIRROR_CLASS_STATUS_OFFSET]
     lsr wip2, wip2, #MIRROR_CLASS_STATUS_SHIFT
     cmp wip2, #MIRROR_CLASS_STATUS_VISIBLY_INITIALIZED
-    b.hs ExecuteNterpImpl
+    b.hs .LExecuteNterpImpl
     cmp wip2, #MIRROR_CLASS_STATUS_INITIALIZED
     b.lo .Linitializing_check
     dmb ish
-    b ExecuteNterpImpl
+    b .LExecuteNterpImpl
 .Linitializing_check:
     cmp wip2, #MIRROR_CLASS_STATUS_INITIALIZING
     b.lo .Lresolution_trampoline
     ldr wip2, [ip, #MIRROR_CLASS_CLINIT_THREAD_ID_OFFSET]
     ldr wip, [xSELF, #THREAD_TID_OFFSET]
     cmp wip, wip2
-    b.eq ExecuteNterpImpl
+    b.eq .LExecuteNterpImpl
 .Lresolution_trampoline:
-    b art_quick_resolution_trampoline
+    BRANCH_SYMBOL art_quick_resolution_trampoline
     .cfi_endproc
     .type EndExecuteNterpWithClinitImpl, #function
     .hidden EndExecuteNterpWithClinitImpl
@@ -1492,6 +1513,7 @@ EndExecuteNterpWithClinitImpl:
 %   pass
 
   OAT_ENTRY ExecuteNterpImpl
+.LExecuteNterpImpl:
     .cfi_startproc
     sub x16, sp, #STACK_OVERFLOW_RESERVED_BYTES
     ldr wzr, [x16]
@@ -1578,22 +1600,12 @@ EndExecuteNterpWithClinitImpl:
 .Lxmm_setup_finished:
     CFI_DEFINE_DEX_PC_WITH_OFFSET(CFI_TMP, CFI_DEX, 0)
 
-    // Prepare xIBASE.
-    //
-    // A full set of opcode handlers has 16KiB. We can quickly construct the handler address by
-    // inserting the opcode from the low 8 bits of the 16-bit instruction into bits 13:6 of a
-    // register holding a 16KiB-aligned start of the handlers. However, with 4KiB pages,
-    // `libart.so` is loaded only on a 4KiB-aligned address. Therefore we emit four sets of nterp
-    // handlers, 20KiB apart, and one of them starts at a 16KiB-aligned address. We fill the 4KiB
-    // gaps with slow-path code. The bits 12-13 of the last handler set address tell us how many
-    // times we need to subtract the 20KiB distance to get the address of the aligned handler set,
-    //     nterp3_op_nop - ((nterp3_op_nop >> 12) & 3) * 20KiB .
-    // To shorten the initialization sequence, we subtract only 16KiB per handler set as the
-    // remaining 4KiB only clears bits 13:12 which shall be replaced by the opcode anyway. Since
-    // the low 12 bits are clear, we use UBFIZ to merge extraction and multiplication by 16KiB.
+    // Prepare xIBASE. See nterp.h for more details.
 #if NTERP_HANDLER_SIZE_LOG2 != 6
 #error "Unexpected handler size."
 #endif
+    // Since the low 12 bits are clear, we use UBFIZ to merge extraction and multiplication by
+    // 16KiB.
     adr xIBASE, nterp3_op_nop
     ubfiz ip, xIBASE, #2, #14  // (nterp3_op_nop >> 12) & 3) * 16KiB
     sub xIBASE, xIBASE, ip
@@ -1642,18 +1654,18 @@ EndExecuteNterpWithClinitImpl:
 // as the assembler compiled each interpreter separately.
 common_errDivideByZero:
     EXPORT_PC
-    bl art_quick_throw_div_zero
+    CALL_SYMBOL art_quick_throw_div_zero
 
 // Expect index in w1, length in w3.
 common_errArrayIndex:
     EXPORT_PC
     mov x0, x1
     mov x1, x3
-    bl art_quick_throw_array_bounds
+    CALL_SYMBOL art_quick_throw_array_bounds
 
 common_errNullObject:
     EXPORT_PC
-    bl art_quick_throw_null_pointer_exception
+    CALL_SYMBOL art_quick_throw_null_pointer_exception
 
 NterpCommonInvokeStatic:
 %   common_invoke_non_range(is_static=True, suffix="invokeStatic")
@@ -1815,7 +1827,7 @@ NterpHotnessCheck:
     ldr xFP, [x0, #OSR_DATA_NATIVE_PC]
 
     // Free the memory holding OSR Data.
-    bl free
+    CALL_SYMBOL NterpFree
 
     // Jump to the compiled code.
     br xFP
@@ -1869,7 +1881,7 @@ nterp_to_nterp_instance_range:
   NTERP_TRAMPOLINE nterp_hot_method, NterpHotMethod
   NTERP_TRAMPOLINE nterp_load_object, NterpLoadObject
 
-  ENTRY nterp_deliver_pending_exception
+  LOCAL_ENTRY nterp_deliver_pending_exception
     DELIVER_PENDING_EXCEPTION
   END nterp_deliver_pending_exception
 
@@ -1896,10 +1908,11 @@ artNterpAsmInstructionEnd:
       .global artNterpAsmInstructionStart
       artNterpAsmInstructionStart = nterp0_op_nop
       .text
-      .balign 4096
+      .balign NTERP_HANDLER_SET_ALIGNMENT
 %   else:
 %     prev_op_nop = "nterp{}_op_nop".format(int(prefix_number) - 1)
-      .org ${prev_op_nop} + 20480
+      // Handler set size + gap between sets.
+      .org ${prev_op_nop} + (NTERP_HANDLER_SET_SIZE + NTERP_HANDLER_SET_GAP)
 
 %def add_slow_path_for_last_prefix(write_fn, *write_args, suffix="_slow_path"):
 %   if opcode_name_prefix != "nterp3_":
@@ -1918,7 +1931,7 @@ artNterpAsmInstructionEnd:
   // Advance to the end of this handler. Causes error if we are past that point.
   .org ${opcode} + NTERP_HANDLER_SIZE  // ${opcode} handler is too big!
 %def opcode_slow_path_start(name):
-  NAME_START ${name}
+  LOCAL_NAME_START ${name}
 %   pass
 %def opcode_slow_path_end(name):
   NAME_END ${name}

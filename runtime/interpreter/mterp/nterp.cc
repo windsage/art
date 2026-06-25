@@ -41,6 +41,21 @@ inline constexpr uintptr_t NterpEncodeMethodPointer(ArtMethod* method) {
   return (reinterpret_cast<uintptr_t>(method) >> 1) | (1ULL << (BitSizeOf<uintptr_t>() - 1));
 }
 
+#if defined(__aarch64__) || defined(__arm__)
+uintptr_t nterp_op_aget_start() {
+  uintptr_t op_nop = reinterpret_cast<uintptr_t>(kNterpLastOpNop);
+  uintptr_t op_aget = reinterpret_cast<uintptr_t>(kNterpLastOpAget);
+  constexpr size_t num_of_sets_mask = kNterpNumOfSets - 1;
+  uintptr_t num_sets_to_subtract =
+      (op_nop >> WhichPowerOf2(kNterpHandlerSetAlignment)) & num_of_sets_mask;
+  static constexpr size_t kThumbModeBit = (kRuntimeISA == InstructionSet::kArm) ? 1u : 0u;
+  DCHECK_ALIGNED(
+      op_nop - num_sets_to_subtract * (kNterpHandlerSetSize + kNterpHandlerSetGap) - kThumbModeBit,
+      kNterpHandlerSetSize);
+  return op_aget - num_sets_to_subtract * (kNterpHandlerSetSize + kNterpHandlerSetGap);
+}
+#endif
+
 bool IsNterpSupported() {
 #ifdef ART_USE_RESTRICTED_MODE
   // TODO(Simulator): Support Nterp.
@@ -112,6 +127,7 @@ ArrayRef<const uint8_t> NterpWithClinitImpl() {
 
 /*
  * Verify some constants used by the nterp interpreter.
+ * See comments in nterp.h for details on the layout of the nterp opcode handlers.
  */
 void CheckNterpAsmConstants() {
   /*
@@ -120,21 +136,15 @@ void CheckNterpAsmConstants() {
    * which one did, but if any one is too big the total size will
    * overflow.
    */
-  constexpr size_t width = kNterpHandlerSize;
   ptrdiff_t interp_size = reinterpret_cast<uintptr_t>(artNterpAsmInstructionEnd) -
                           reinterpret_cast<uintptr_t>(artNterpAsmInstructionStart);
-  static_assert(kNumPackedOpcodes * width != 0);
-  // For arm/arm64, we have four sets of opcode handlers, 20KiB apart, to get a handler set with
-  // 16KiB alignment for quick opcode dispatch. Each handler set is 16KiB and the 4KiB gaps
-  // hold slow paths for the handler sets. Slow paths for the last handler set are located
-  // after the `artNterpAsmInstructionEnd`.
-  static constexpr size_t kNumHandlerSets =
-      (kRuntimeISA == InstructionSet::kArm64 || kRuntimeISA == InstructionSet::kArm) ? 4 : 1;
+  static_assert(kNterpHandlerSetSize != 0);
   static constexpr size_t kExpectedSize =
-      kNumHandlerSets * kNumPackedOpcodes * width + (kNumHandlerSets - 1) * 4 * KB;
+      kNterpNumOfSets * kNterpHandlerSetSize + (kNterpNumOfSets - 1) * kNterpHandlerSetGap;
   if (interp_size != kExpectedSize) {
-    LOG(FATAL) << "ERROR: unexpected asm interp size " << interp_size
-               << "(did an instruction handler exceed " << width << " bytes?)";
+    LOG(FATAL) << "ERROR: unexpected asm interp size " << interp_size << ", expected "
+               << kExpectedSize << " (did an instruction handler exceed " << kNterpHandlerSize
+               << " bytes?)";
   }
 }
 
@@ -262,12 +272,6 @@ extern "C" void NterpSetupArm32Fprs(const char* shorty,
 }
 
 #endif
-
-extern "C" const dex::CodeItem* NterpGetCodeItem(ArtMethod* method)
-    REQUIRES_SHARED(Locks::mutator_lock_) {
-  ScopedAssertNoThreadSuspension sants("In nterp");
-  return method->GetCodeItem();
-}
 
 extern "C" const char* NterpGetShorty(ArtMethod* method)
     REQUIRES_SHARED(Locks::mutator_lock_) {
@@ -796,7 +800,7 @@ extern "C" uint32_t NterpGetInstanceFieldOffset(Thread* self,
   // semantics of not throwing when null is stored.
   bool update_cache = true;
   if (opcode == Instruction::IPUT_OBJECT &&
-      cls->HasTypeChecksFailure() &&
+      caller->GetDeclaringClass()->HasTypeChecksFailure() &&
       resolved_field->ResolveType() == nullptr) {
     DCHECK(self->IsExceptionPending());
     if (registers[inst->VRegA_22c()] != 0u) {
@@ -1145,8 +1149,22 @@ extern "C" ssize_t NterpDoSparseSwitch(const uint16_t* switchData, int32_t testV
   return kInstrLen;
 }
 
+// Tiny native-ABI wrappers that nterp may call directly from .S assembly.
+//
+// For restricted mode, calls to the native ABI use a specific relocation type which cannot be used
+// for symbols external to libart, e.g.: to libc. These wrappers provide local libart symbols that
+// the assembly can call instead.
+
 extern "C" void NterpFree(void* val) {
   free(val);
+}
+
+extern "C" double NterpFmod(double x, double y) {
+  return fmod(x, y);
+}
+
+extern "C" float NterpFmodF(float x, float y) {
+  return fmodf(x, y);
 }
 
 }  // namespace interpreter
