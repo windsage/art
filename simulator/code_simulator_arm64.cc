@@ -22,6 +22,7 @@
 #include "base/utils.h"
 #include "entrypoints/quick/runtime_entrypoints_list.h"
 #include "fault_handler.h"
+#include "interpreter/mterp/nterp_entrypoints.h"
 #include "oat/oat_quick_method_header.h"
 #include "thread-current-inl.h"
 
@@ -38,6 +39,7 @@ static constexpr bool kSimDebuggerEnabled = false;
 
 extern "C" const void* GetQuickInvokeStub();
 extern "C" const void* GetQuickInvokeStaticStub();
+extern "C" const void* GetQuickOsrStub();
 extern "C" const void* GetQuickThrowNullPointerExceptionFromSignal();
 extern "C" const void* GetQuickThrowStackOverflow();
 extern "C" const void* GetQuickImplicitSuspend();
@@ -172,14 +174,15 @@ class ARTSimulator final : public Simulator {
           WriteDRegister(0, bit_cast<double>(result_end));
         });
 
-    // Define a macro that will extract information from RUNTIME_ENTRYPOINT_LIST to create an
-    // interception. Already-registered interceptions (e.g.:
+    // Define a macro that will extract information from RUNTIME_ENTRYPOINT_LIST and
+    // NTERP_ENTRYPOINT_LIST to create an interception. Already-registered interceptions (e.g.:
     // artArm64SimulatorGenericJNIPlaceholder) above will not be registered again as only one
     // interception for each function can be registered.
 #define ENTRYPOINT_ENUM(name, attr, rettype, ...) RegisterRuntimeEntrypoint(&name);
 
     // Register all C++ quick entrypoints.
     RUNTIME_ENTRYPOINT_LIST(ENTRYPOINT_ENUM)
+    NTERP_ENTRYPOINT_LIST(ENTRYPOINT_ENUM)
 #undef ENTRYPOINT_ENUM
   }
 
@@ -339,6 +342,38 @@ void CodeSimulatorArm64::Invoke(ArtMethod* method,
   RunFrom(quick_code);
 }
 
+void CodeSimulatorArm64::DoOsr(void** stack,
+                               size_t stack_size_in_bytes,
+                               const uint8_t* native_pc,
+                               JValue* result,
+                               const char* shorty,
+                               Thread* self)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  /*  extern "C"
+   *     void art_quick_osr_stub(void** stack,                x0
+   *                             size_t stack_size_in_bytes,  x1
+   *                             const uint8_t* native_pc,    x2
+   *                             JValue* result,              x3
+   *                             const char* shorty,          x4
+   *                             Thread* self);               x5 */
+  ARTSimulator* simulator = GetSimulator();
+  size_t arg_no = 0;
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(stack));
+  simulator->WriteXRegister(arg_no++, stack_size_in_bytes);
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(native_pc));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(result));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(shorty));
+  simulator->WriteXRegister(arg_no++, reinterpret_cast<uint64_t>(self));
+
+  // The simulator will stop (and return from RunFrom) when it encounters pc == 0.
+  simulator->WriteLr(0);
+
+  int64_t quick_code = reinterpret_cast<int64_t>(GetQuickOsrStub());
+
+  DCHECK_NE(quick_code, 0);
+  RunFrom(quick_code);
+}
+
 int64_t CodeSimulatorArm64::GetStackPointer() {
   return GetSimulator()->get_sp();
 }
@@ -402,6 +437,15 @@ bool CodeSimulatorArm64::HandleNullPointer([[maybe_unused]] int sig,
   if (!NullPointerHandler::IsValidMethod(*sp) ||
       !NullPointerHandler::IsValidReturnPc(sp, return_pc)) {
     return false;
+  }
+
+  if (return_pc - interpreter::nterp_op_aget_start() < interpreter::kNterpAgetAputHandlersSize) {
+    // Export the dex PC here, so that the nterp `aget*`/`aput*` opcode handlers do not need
+    // to export it before doing implicit null checks. The `EXPORT_PC` in nterp expands to
+    //     stur    x22, [x25, #-0x10]
+    uintptr_t* dex_pc_slot = reinterpret_cast<uintptr_t*>(
+        sim->ReadXRegister(interpreter::kNterpRefsReg) - interpreter::kNterpExportedDexPcOffset);
+    *dex_pc_slot = sim->ReadXRegister(interpreter::kNterpDexPcReg);
   }
 
   // Push the return PC to the stack and pass the fault address in LR.

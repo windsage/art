@@ -156,6 +156,13 @@ flag {
 }
 
 flag {
+  name: "hprof_copy_prefork_smaps"
+  namespace: "perfetto"
+  description: "Flag to copy the original process' /proc/self/smaps into a memfd before the plugin forks."
+  bug: "476126931"
+}
+
+flag {
   name: "reduce_immune_space_zram_reads"
   namespace: "art_performance"
   description: "Optimizing immune space access to reduce zram reads"
@@ -195,4 +202,12 @@ flag {
   namespace: "adb"
   description: "Disable DDM in JDWP"
   bug: "333926583"
+}
+
+# Flag for enabling the per process profiles and app images feature
+flag {
+  name: "per_process_profiles_and_app_images"
+  namespace: "art_cloud"
+  description: "Flag to control per process profiles and app images feature"
+  bug: "526074716"
 }

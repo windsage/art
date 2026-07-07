@@ -499,6 +499,7 @@ void CodeGenerator::CreateStringBuilderAppendLocations(HStringBuilderAppend* ins
   instruction->GetLocations()->SetInAt(instruction->FormatIndex(),
                                        Location::ConstantLocation(instruction->GetFormat()));
 
+  BitVector* stack_mask = locations->GetStackMask();
   uint32_t format = static_cast<uint32_t>(instruction->GetFormat()->GetValue());
   uint32_t f = format;
   PointerSize pointer_size = InstructionSetPointerSize(GetInstructionSet());
@@ -510,6 +511,11 @@ void CodeGenerator::CreateStringBuilderAppendLocations(HStringBuilderAppend* ins
       case StringBuilderAppend::Argument::kStringBuilder:
       case StringBuilderAppend::Argument::kString:
       case StringBuilderAppend::Argument::kCharArray:
+        // Mark reference arguments in the stack mask. The runtime entrypoint shall not
+        // need to wrap these references in `Handle<>`s before allocating the `String`.
+        // They will be visited and updated by moving GCs as needed.
+        DCHECK_EQ(stack_offset % kVRegSize, 0u);
+        stack_mask->SetBit(stack_offset / kVRegSize);
         static_assert(sizeof(StackReference<mirror::Object>) == sizeof(uint32_t), "Size check.");
         FALLTHROUGH_INTENDED;
       case StringBuilderAppend::Argument::kBoolean:
@@ -806,8 +812,7 @@ std::unique_ptr<CodeGenerator> CodeGenerator::Create(HGraph* graph,
 #endif
 #ifdef ART_ENABLE_CODEGEN_arm64
     case InstructionSet::kArm64: {
-      return std::unique_ptr<CodeGenerator>(
-          new (allocator) arm64::CodeGeneratorARM64(graph, compiler_options, stats));
+      return arm64::CodeGeneratorARM64::Create(graph, compiler_options, stats);
     }
 #endif
 #ifdef ART_ENABLE_CODEGEN_riscv64

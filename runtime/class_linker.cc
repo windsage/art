@@ -1836,7 +1836,6 @@ bool AppImageLoadingHelper::Update(
   Runtime* const runtime = Runtime::Current();
   gc::Heap* const heap = runtime->GetHeap();
   const ImageHeader& header = space->GetImageHeader();
-  int32_t number_of_dex_cache_arrays_cleared = 0;
   {
     // Register dex caches with the class loader.
     WriterMutexLock mu(self, *Locks::classlinker_classes_lock_);
@@ -1845,24 +1844,10 @@ bool AppImageLoadingHelper::Update(
       {
         WriterMutexLock mu2(self, *Locks::dex_lock_);
         CHECK(class_linker->FindDexCacheDataLocked(*dex_file) == nullptr);
-        if (runtime->GetStartupCompleted()) {
-          number_of_dex_cache_arrays_cleared++;
-          // Free up dex cache arrays that we would only allocate at startup.
-          // We do this here before registering and within the lock to be
-          // consistent with `StartupCompletedTask`.
-          dex_cache->UnlinkStartupCaches();
-        }
         VLOG(image) << "App image registers dex file " << dex_file->GetLocation();
         class_linker->RegisterDexFileLocked(*dex_file, dex_cache, class_loader.Get());
       }
     }
-  }
-  if (number_of_dex_cache_arrays_cleared == dex_caches->GetLength()) {
-    // Free up dex cache arrays that we would only allocate at startup.
-    // If `number_of_dex_cache_arrays_cleared` isn't the number of dex caches in
-    // the image, then there is a race with the `StartupCompletedTask`, which
-    // will release the space instead.
-    space->ReleaseMetadata();
   }
 
   if (ClassLinker::kAppImageMayContainStrings) {
@@ -3802,6 +3787,9 @@ ObjPtr<mirror::Class> ClassLinker::DefineClass(Thread* self,
              && !h_new_class->IsArrayClass()
              && !h_new_class->IsPrimitive()
              && !h_new_class->IsProxyClass()) {
+    // Final fields of certain BCP classes are treated specially: runtime assumes that their value
+    // never changes to do more aggressive constant-folding and other optimizations.
+
     // `final` fields in box and Atomic*FieldUpdater implementation classes and classes defined in
     // java.lang.invoke package classes are unmodifiable too.
     std::string_view class_name = h_new_class->GetDescriptorView();
@@ -3864,6 +3852,22 @@ ObjPtr<mirror::Class> ClassLinker::DefineClass(Thread* self,
     for (ArtField& field : h_new_class->GetFields()) {
       if (field.IsFinal()) {
         field.SetMonotonicField();
+      }
+    }
+  }
+
+  // We currently only support @Stable on BCP classes. Non-BCP support will be added later.
+  // Primitive and array classes have no fields. Proxy classes fields are not annotated with
+  // @Stable.
+  if (h_new_class->IsBootStrapClassLoaded() &&
+      !h_new_class->IsArrayClass() &&
+      !h_new_class->IsPrimitive() &&
+      !h_new_class->IsProxyClass()) {
+    static constexpr const std::string_view kStableAnnotation =
+        "Ljdk/internal/vm/annotation/Stable;"sv;
+    for (ArtField& field : h_new_class->GetFields()) {
+      if (annotations::IsFieldAnnotationPresent(dex_file, h_new_class, &field, kStableAnnotation)) {
+        field.SetStableField();
       }
     }
   }
@@ -3961,10 +3965,6 @@ uint32_t ClassLinker::SizeOfClassWithoutEmbeddedTables(const DexFile& dex_file,
 void ClassLinker::FixupStaticTrampolines(Thread* self, ObjPtr<mirror::Class> klass) {
   ScopedAssertNoThreadSuspension sants(__FUNCTION__);
   DCHECK(klass->IsVisiblyInitialized()) << klass->PrettyDescriptor();
-  size_t num_direct_methods = klass->NumDirectMethods();
-  if (num_direct_methods == 0) {
-    return;  // No direct methods => no static methods.
-  }
   if (UNLIKELY(klass->IsProxyClass())) {
     return;
   }
@@ -4009,7 +4009,6 @@ void ClassLinker::FixupStaticTrampolines(Thread* self, ObjPtr<mirror::Class> kla
       instrumentation->UpdateMethodsCode(&method, quick_code);
     }
   }
-  // Ignore virtual methods on the iterator.
 }
 
 // Does anything needed to make sure that the compiler will not generate a direct invoke to this
@@ -11134,6 +11133,17 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForMethod(
         if (UNLIKELY(target_method == nullptr)) {
           break;
         }
+        // invoke-super shall call virtual methods defined in supoerclasses. const-method-handle
+        // should mimic that behaviour.
+        if (!target_method->GetDeclaringClass()->IsAssignableFrom(referrer->GetDeclaringClass())) {
+          ThrowIllegalAccessError(referrer->GetDeclaringClass(),
+                                  "Caller class (%s) must be a subclass of the"
+                                  " class where %s is declared",
+                                  referrer->GetDeclaringClass()->PrettyClass().c_str(),
+                                  target_method->PrettyMethod().c_str());
+          target_method = nullptr;
+          break;
+        }
         // Find the method specified in the parent in referring class
         // so invoke-super invokes the method in the parent of the
         // referrer.
@@ -11685,14 +11695,6 @@ void ClassLinker::CleanupClassLoaders() {
         runtime->RemoveGeneratedCodeRange(oat_file->Begin() + exec_offset, exec_size);
       }
     }
-  }
-
-  if (runtime->GetStartupLinearAlloc() != nullptr) {
-    // Because the startup linear alloc can contain dex cache arrays associated
-    // to class loaders that got unloaded, we need to delete these
-    // arrays.
-    StartupCompletedTask::DeleteStartupDexCaches(self, /* called_by_gc= */ true);
-    DCHECK_EQ(runtime->GetStartupLinearAlloc(), nullptr);
   }
 }
 

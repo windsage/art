@@ -461,6 +461,9 @@ Runtime::~Runtime() {
         << "\n";
   }
 
+  // Wait for the runtime image write task to complete.
+  WaitForRuntimeImageWriteToComplete();
+
   // Wait for the workers of thread pools to be created since there can't be any
   // threads attaching during shutdown.
   WaitForThreadPoolWorkersToStart();
@@ -593,7 +596,6 @@ Runtime::~Runtime() {
   // Destroy allocators before shutting down the MemMap because they may use it.
   java_vm_.reset();
   linear_alloc_.reset();
-  delete ReleaseStartupLinearAlloc();
   linear_alloc_arena_pool_.reset();
   arena_pool_.reset();
   jit_arena_pool_.reset();
@@ -2010,17 +2012,15 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
     jit_arena_pool_.reset(new MemMapArenaPool(/* low_4gb= */ false, "CompilerMetadata"));
   }
 
-  // For 64 bit compilers, it needs to be in low 4GB in the case where we are cross compiling for a
-  // 32 bit target. In this case, we have 32 bit pointers in the dex cache arrays which can't hold
-  // when we have 64 bit ArtMethod pointers.
-  const bool low_4gb = IsAotCompiler() && Is64BitInstructionSet(kRuntimeISA);
+  // We allocate LinearAlloc in low 4GB on 64-bit instruction sets so that pointers to
+  // LinearAlloc (like methods_ and fields_ in Class) can compress to 32-bit.
+  const bool low_4gb = Is64BitInstructionSet(kRuntimeISA);
   if (gUseUserfaultfd) {
     linear_alloc_arena_pool_.reset(new GcVisitedArenaPool(low_4gb, IsZygote()));
   } else if (low_4gb) {
     linear_alloc_arena_pool_.reset(new MemMapArenaPool(low_4gb));
   }
   linear_alloc_.reset(CreateLinearAlloc());
-  startup_linear_alloc_.store(CreateLinearAlloc(), std::memory_order_relaxed);
 
   small_lrt_allocator_ = new jni::SmallLrtAllocator();
 
@@ -3282,9 +3282,6 @@ void Runtime::SetupLinearAllocForPostZygoteFork(Thread* self) {
     if (GetLinearAlloc() != nullptr) {
       GetLinearAlloc()->SetupForPostZygoteFork(self);
     }
-    if (GetStartupLinearAlloc() != nullptr) {
-      GetStartupLinearAlloc()->SetupForPostZygoteFork(self);
-    }
     {
       Locks::mutator_lock_->AssertNotHeld(self);
       ReaderMutexLock mu2(self, *Locks::mutator_lock_);
@@ -3736,6 +3733,41 @@ void Runtime::DCheckNoTransactionCheckAllowed() {
     if (self != nullptr) {
       self->AssertNoTransactionCheckAllowed();
     }
+  }
+}
+
+ThreadPool* Runtime::CreateRuntimeImageThreadPool() {
+  MutexLock mu(Thread::Current(), *Locks::runtime_thread_pool_lock_);
+  if (runtime_image_thread_pool_ != nullptr) {
+    return nullptr;
+  }
+  constexpr size_t kStackSize = 64 * KB;
+  runtime_image_thread_pool_.reset(
+      ThreadPool::Create("Runtime Image Writer Pool",
+                         /*num_threads=*/1,
+                         /*create_peers=*/false,
+                         kStackSize));
+  runtime_image_thread_pool_->StartWorkers(Thread::Current());
+  return runtime_image_thread_pool_.get();
+}
+
+void Runtime::DeleteRuntimeImageThreadPool() {
+  std::unique_ptr<ThreadPool> pool;
+  {
+    MutexLock mu(Thread::Current(), *Locks::runtime_thread_pool_lock_);
+    pool = std::move(runtime_image_thread_pool_);
+  }
+}
+
+void Runtime::WaitForRuntimeImageWriteToComplete() {
+  Thread* self = Thread::Current();
+  std::unique_ptr<ThreadPool> pool;
+  {
+    MutexLock mu(self, *Locks::runtime_thread_pool_lock_);
+    pool = std::move(runtime_image_thread_pool_);
+  }
+  if (pool != nullptr) {
+    pool->Wait(self, /* do_work= */ false, /* may_hold_locks= */ false);
   }
 }
 

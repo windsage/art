@@ -1719,24 +1719,40 @@ END art_quick_proxy_invoke_handler
      * x0 is the conflict ArtMethod.
      * x15 is a hidden argument that holds the target interface method.
      *
-     * Note that this stub writes to xIP0, and x0.
+     * Note that this stub writes to xIP0, x0, x9, and x10.
+     * x9-x10 are used as temporary registers in the unrolled loop, which is
+     * safe because they are caller-saved in the ART managed code ABI.
      */
 ENTRY art_quick_imt_conflict_trampoline
     ldr xIP0, [x0, #ART_METHOD_JNI_OFFSET_64]  // Load ImtConflictTable
-    ldr x0, [xIP0]  // Load first entry in ImtConflictTable.
 .Limt_table_iterate:
-    cmp x0, x15
+    // We unroll the loop 2 times using load-pair (ldp) to load the interface
+    // and implementation methods together, reducing memory latency effects.
+    // Each entry is 16 bytes: [interface_method (8B), implementation_method (8B)]
+
+    // Entry 0: Load interface (x9) and implementation (x10).
+    ldp x9, x10, [xIP0]
+    cmp x9, x15
     // Branch if found. Benchmarks have shown doing a branch here is better.
-    beq .Limt_table_found
-    // If the entry is null, the interface method is not in the ImtConflictTable.
-    cbz x0, .Lconflict_trampoline
-    // Iterate over the entries of the ImtConflictTable.
-    ldr x0, [xIP0, #(2 * __SIZEOF_POINTER__)]!
+    beq .Lhit
+    // If the interface method is null, we reached the end of the table.
+    // Jump to conflict trampoline to resolve.
+    cbz x9, .Lconflict_trampoline
+
+    // Entry 1: Load interface (x9) and implementation (x10), reusing registers.
+    ldp x9, x10, [xIP0, #16]
+    cmp x9, x15
+    beq .Lhit
+    cbz x9, .Lconflict_trampoline
+
+    // Iterate over the next 2 entries of the ImtConflictTable (2 * 16B = 32B).
+    add xIP0, xIP0, #32
     b .Limt_table_iterate
-.Limt_table_found:
-    // We successfully hit an entry in the table. Load the target method
-    // and jump to it.
-    ldr x0, [xIP0, #__SIZEOF_POINTER__]
+
+    // We successfully hit an entry in the table. Move the target method
+    // to x0 and jump to it.
+.Lhit:
+    mov x0, x10
     ldr xIP0, [x0, #ART_METHOD_QUICK_CODE_OFFSET_64]
     br xIP0
 .Lconflict_trampoline:
@@ -2553,6 +2569,28 @@ ENTRY art_quick_update_inline_cache
     // Don't update the cache if we are marking.
     cbnz wMR, .Ldone
 #endif
+#if defined(ART_USE_RESTRICTED_MODE)
+    // The simulator can't accurately simulate load/store exclusive instructions so update the
+    // inline cache in a runtime helper which can use host synchronisation methods.
+    .extern artUpdateInlineCacheFromCode
+
+    // The inline cache update runs in the middle of invoke setup. The invoke
+    // arguments are still live in x1-x7 and d0-d7, and x0 still holds the
+    // receiver class that we need after the helper returns. Save those live
+    // caller-saved registers plus LR across the helper call.
+    SAVE_ALL_ARGS_INCREASE_FRAME /*padding*/ 8 + /*LR*/ 8
+    SAVE_REG xLR, ALL_ARGS_SIZE + /*padding*/ 8
+
+    // x0 already holds the class reference.
+    mov x1, x8                                // InlineCache* inline_cache
+    CALL_SYMBOL artUpdateInlineCacheFromCode  // artUpdateInlineCacheFromCode(cls, inline_cache)
+
+    // Restore the live invoke state and continue with the invoke.
+    RESTORE_REG xLR, ALL_ARGS_SIZE + /*padding*/ 8
+    RESTORE_ALL_ARGS_DECREASE_FRAME /*padding*/ 8 + /*LR*/ 8
+
+    ret
+#else
 .Lentry1:
     ldr w9, [x8, #INLINE_CACHE_CLASSES_OFFSET]
     cmp w9, w0
@@ -2602,6 +2640,7 @@ ENTRY art_quick_update_inline_cache
     str  w0, [x8, #INLINE_CACHE_CLASSES_OFFSET+16]
 .Ldone:
     ret
+#endif  // defined(ART_USE_RESTRICTED_MODE)
 END art_quick_update_inline_cache
 
 // On entry, method is at the bottom of the stack.

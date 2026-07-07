@@ -17,6 +17,7 @@
 #include "profile_saver.h"
 
 #include <fcntl.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -66,9 +67,13 @@
 namespace art HIDDEN {
 
 using Hotness = ProfileCompilationInfo::MethodHotness;
+using ProcessInfo = ProfileCompilationInfo::ProcessInfo;
+using ProcessFlags = ProfileCompilationInfo::ProcessFlags;
 
 ProfileSaver* ProfileSaver::instance_ = nullptr;
 pthread_t ProfileSaver::profiler_pthread_ = 0U;
+Mutex ProfileSaver::process_name_lock_("ProfileSaver process name lock");
+std::string_view ProfileSaver::process_name_cache_;
 
 static_assert(ProfileCompilationInfo::kIndividualInlineCacheSize ==
               InlineCache::kIndividualCacheSize,
@@ -660,6 +665,46 @@ static bool IsMethodPreviouslyWarm(ArtMethod* method) {
   return method->PreviouslyWarm();
 }
 
+std::string_view ProfileSaver::GetProcessName() {
+  {
+    MutexLock mu(Thread::Current(), process_name_lock_);
+    if (!process_name_cache_.empty()) {
+      return process_name_cache_;
+    }
+  }
+
+  std::string_view process_name;
+#ifdef ART_TARGET_ANDROID
+  const char* prog_name = getprogname();
+  std::string_view prog_name_view = (prog_name != nullptr) ? prog_name : "<unknown>";
+  const std::string& package_name = Runtime::Current()->GetProcessPackageName();
+  if (!package_name.empty() && prog_name_view.starts_with(package_name)) {
+    if (prog_name_view.size() == package_name.size()) {
+      process_name = "<default>";
+    } else if (prog_name_view[package_name.size()] == ':') {
+      process_name = prog_name_view.substr(package_name.size());
+    } else {
+      process_name = prog_name_view;
+    }
+  } else {
+    process_name = prog_name_view;
+  }
+#else
+  process_name = "<host>";
+#endif
+  if (process_name.size() > ProfileCompilationInfo::kMaxProcessKeyLength) {
+    process_name = process_name.substr(0, ProfileCompilationInfo::kMaxProcessKeyLength);
+  } else if (process_name.empty()) {
+    process_name = "<unknown>";
+  }
+
+  {
+    MutexLock mu(Thread::Current(), process_name_lock_);
+    process_name_cache_ = process_name;
+  }
+  return process_name;
+}
+
 void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std::string>& locations,
                                                              ProfileCompilationInfo* profile_info) {
   // Move members to local variables to allow the compiler to optimize this properly.
@@ -688,6 +733,16 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
 
   // Use a single string for array descriptors to avoid too many reallocations.
   std::string array_class_descriptor;
+  // Retrieve `ProcessInfo` when per-process profiling is enabled (used to record process flags and
+  // startup classes). This pointer is passed to `AddClass` below to associate classes with this
+  // process across the profiled dex files.
+  ProfileCompilationInfo::ProcessInfo* process_info = nullptr;
+  if (com::android::art::rw::flags::per_process_profiles_and_app_images()) {
+    process_info = profile_info->GetOrAddProcess(ProfileSaver::GetProcessName());
+    if (process_info != nullptr && Runtime::Current()->WasEverJankPerceptible()) {
+      process_info->flags.AddFlag(ProfileCompilationInfo::ProcessFlags::kForeground);
+    }
+  }
 
   // Process classes and methods.
   for (const auto& entry : dex_file_records_map_) {
@@ -717,12 +772,12 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
         dex::TypeIndex type_index =
             profile_info->FindOrCreateTypeIndex(*dex_file, array_class_descriptor);
         if (type_index.IsValid()) {
-          profile_info->AddClass(profile_index, type_index);
+          profile_info->AddClass(profile_index, type_index, process_info);
         }
       } else {
         // Non-array class.
         if (ShouldCollectClasses(startup)) {
-          profile_info->AddClass(profile_index, class_record.type_index);
+          profile_info->AddClass(profile_index, class_record.type_index, process_info);
         }
         LengthPrefixedArray<ArtMethod>* methods = class_record.methods;
         if (methods != nullptr) {
@@ -774,7 +829,7 @@ void ProfileSaver::GetClassesAndMethodsHelper::UpdateProfile(const std::set<std:
           dex::TypeIndex type_index =
               profile_info->FindOrCreateTypeIndex(*dex_file, array_class_descriptor);
           if (type_index.IsValid()) {
-            profile_info->AddClass(profile_index, type_index);
+            profile_info->AddClass(profile_index, type_index, process_info);
           }
         }
       }
@@ -1094,6 +1149,9 @@ void ProfileSaver::Start(const ProfileSaverOptions& options,
       code_paths_to_profile.push_back(location);
     }
   }
+
+  // Call `GetProcessName` here to cache it, ensuring consistency if used later.
+  ProfileSaver::GetProcessName();
 
   MutexLock mu(Thread::Current(), *Locks::profiler_lock_);
   // Support getting profile samples for the boot class path. This will be used to generate the boot

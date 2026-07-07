@@ -32,6 +32,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -43,11 +44,11 @@
 #include "android-base/unique_fd.h"
 #include "base/arena_allocator.h"
 #include "base/bit_utils.h"
+#include "base/calloc_arena_pool.h"
 #include "base/dumpable.h"
 #include "base/file_utils.h"
 #include "base/globals.h"
 #include "base/logging.h"  // For VLOG.
-#include "base/calloc_arena_pool.h"
 #include "base/os.h"
 #include "base/safe_map.h"
 #include "base/scoped_flock.h"
@@ -241,8 +242,15 @@ enum class ProfileCompilationInfo::FileSectionType : uint32_t {
   // processes, e.g. initializing random seed).
   kClassesNoPreload = 5,
 
+  // Section to extract process names and possibly info about the processes such as whether
+  // it is foreground or background.
+  kProcesses = 6,
+
+  // Section used to record the startup classes used by each process.
+  kProcessStartupClasses = 7,
+
   // The number of known sections.
-  kNumberOfSections = 6
+  kNumberOfSections = 8
 };
 
 class ProfileCompilationInfo::FileSectionInfo {
@@ -573,6 +581,7 @@ ProfileCompilationInfo::ProfileCompilationInfo(ArenaPool* custom_arena_pool, boo
       allocator_(custom_arena_pool),
       info_(allocator_.Adapter(kArenaAllocProfile)),
       profile_key_map_(std::less<const std::string_view>(), allocator_.Adapter(kArenaAllocProfile)),
+      processes_(ProcessNameComparator(), allocator_.Adapter(kArenaAllocProfile)),
       extra_descriptors_(),
       extra_descriptors_indexes_(ExtraDescriptorHash(&extra_descriptors_),
                                  ExtraDescriptorEquals(&extra_descriptors_)) {
@@ -747,7 +756,11 @@ dex::TypeIndex ProfileCompilationInfo::FindOrCreateTypeIndex(const DexFile& dex_
 
 bool ProfileCompilationInfo::AddClass(const DexFile& dex_file,
                                       std::string_view descriptor,
-                                      const ProfileSampleAnnotation& annotation) {
+                                      const ProfileSampleAnnotation& annotation,
+                                      std::variant<ProcessInfo*, std::string_view> process_info) {
+  ProcessInfo* proc_info = std::holds_alternative<ProcessInfo*>(process_info)
+                               ? std::get<ProcessInfo*>(process_info)
+                               : GetOrAddProcess(std::get<std::string_view>(process_info));
   DexFileData* const data = GetOrAddDexFileData(&dex_file, annotation);
   if (data == nullptr) {  // checksum mismatch
     return false;
@@ -757,33 +770,8 @@ bool ProfileCompilationInfo::AddClass(const DexFile& dex_file,
     return false;
   }
   data->class_set.insert(type_index);
+  AddClassForProcess(proc_info, data, type_index);
   return true;
-}
-
-bool ProfileCompilationInfo::MergeWith(const std::string& filename) {
-  std::string error;
-#ifdef _WIN32
-  int flags = O_RDONLY;
-#else
-  int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
-#endif
-  ScopedFlock profile_file =
-      LockedFile::Open(filename.c_str(), flags, /*block=*/false, &error);
-
-  if (profile_file.get() == nullptr) {
-    LOG(WARNING) << "Couldn't lock the profile file " << filename << ": " << error;
-    return false;
-  }
-
-  int fd = profile_file->Fd();
-
-  ProfileLoadStatus status = LoadInternal(fd, &error);
-  if (status == ProfileLoadStatus::kSuccess) {
-    return true;
-  }
-
-  LOG(WARNING) << "Could not load profile data from file " << filename << ": " << error;
-  return false;
 }
 
 bool ProfileCompilationInfo::HasArtService() {
@@ -1006,16 +994,24 @@ static bool WriteBuffer(int fd, const void* buffer, size_t byte_count) {
  * either plaintext or separately zipped. However, we're writing sections
  * without any gaps with the following order and compression:
  *   DexFiles - mandatory, plaintext
+ *   Processes - optional, zipped
  *   ExtraDescriptors - optional, zipped
  *   Classes - optional, zipped
  *   ClassesNoPreload - optional, zipped
  *   Methods - optional, zipped
+ *   ProcessStartupClasses - optional, zipped
  *   AggregationCounts - optional, zipped, server-side
  *
  * DexFiles:
  *    number_of_dex_files
  *    (checksum,num_type_ids,num_method_ids,profile_key)[number_of_dex_files]
  * where `profile_key` is a length-prefixed string, the length is `uint16_t`.
+ *
+ * Processes:
+ *    number_of_processes
+ *    (process_name,process_flags)[number_of_processes]
+ * where `process_name` is a length-prefixed string, the length is `uint16_t`.
+ *  `process_flags` is `uint16_t`.
  *
  * ExtraDescriptors:
  *    number_of_extra_descriptors
@@ -1030,6 +1026,15 @@ static bool WriteBuffer(int fd, const void* buffer, size_t byte_count) {
  * as smaller numbers are likely to compress better.
  *
  * ClassesNoPreload: the same format as 'Classes' section
+ *
+ * ProcessStartupClasses contains records for any number of processes and dex files,
+ * each consisting of:
+ *    process_index  // Index of the process in Processes section.
+ *    profile_index  // Index of the dex file in DexFiles section.
+ *    number_of_classes
+ *    bitmap_data    // Bitmap of size `number_of_classes` (rounded up to bytes) indicating startup
+ *                   // classes.
+ * where records are ordered by `process_index`.
  *
  * Methods contains records for any number of dex files, each consisting of:
  *    profile_index  // Index of the dex file in DexFiles section.
@@ -1059,6 +1064,14 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
 
   // Collect uncompressed section sizes.
   // Use `uint64_t` and assume this cannot overflow as we would have run out of memory.
+  uint64_t process_section_size = 0u;
+  if (!processes_.empty()) {
+    process_section_size += sizeof(uint16_t);  // Number of processes.
+    for (const auto& process_info : processes_) {
+      // Length-prefixed string, the length is `uint16_t`. Process flags are `uint16_t`.
+      process_section_size += sizeof(uint16_t) + process_info->name.size() + sizeof(uint16_t);
+    }
+  }
   uint64_t extra_descriptors_section_size = 0u;
   if (!extra_descriptors_.empty()) {
     extra_descriptors_section_size += sizeof(uint16_t);  // Number of descriptors.
@@ -1071,6 +1084,7 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
   uint64_t classes_section_size = 0u;
   uint64_t classes_no_preload_section_size = 0u;
   uint64_t methods_section_size = 0u;
+  uint64_t process_startup_classes_section_size = 0u;
   DCHECK_LE(info_.size(), MaxProfileIndex());
   for (const std::unique_ptr<DexFileData>& dex_data : info_) {
     if (dex_data->profile_key.size() > kMaxDexFileKeyLength) {
@@ -1084,22 +1098,31 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
     classes_section_size += dex_data->ClassesDataSize();
     classes_no_preload_section_size += dex_data->ClassesNoPreloadDataSize();
     methods_section_size += dex_data->MethodsDataSize();
+
+    for (const std::unique_ptr<ProcessInfo>& process_info : processes_) {
+      process_startup_classes_section_size += dex_data->ProcessStartupClassesDataSize(
+          process_info.get());  // ProcessIndex + ProfileIndex +
+                                // NumClasses + ClassRankBitmap
+    }
   }
 
   const uint32_t file_section_count =
       /* dex files */ 1u +
+      /* processes */ (process_section_size != 0u ? 1u : 0u) +
       /* extra descriptors */ (extra_descriptors_section_size != 0u ? 1u : 0u) +
       /* classes */ (classes_section_size != 0u ? 1u : 0u) +
       /* classes-no-preload */ (classes_no_preload_section_size != 0u ? 1u : 0u) +
-      /* methods */ (methods_section_size != 0u ? 1u : 0u);
+      /* methods */ (methods_section_size != 0u ? 1u : 0u) +
+      /* process-startup-classes */ (process_startup_classes_section_size != 0u ? 1u : 0u);
   uint64_t header_and_infos_size =
       sizeof(FileHeader) + file_section_count * sizeof(FileSectionInfo);
 
   // Check size limit. Allow large profiles for non target builds for the case
   // where we are merging many profiles to generate a boot image profile.
   uint64_t total_uncompressed_size = header_and_infos_size + dex_files_section_size +
-                                     extra_descriptors_section_size + classes_section_size +
-                                     classes_no_preload_section_size + methods_section_size;
+                                     process_section_size + extra_descriptors_section_size +
+                                     classes_section_size + classes_no_preload_section_size +
+                                     methods_section_size + process_startup_classes_section_size;
   VLOG(profiler) << "Required capacity: " << total_uncompressed_size << " bytes.";
   if (total_uncompressed_size > GetSizeErrorThresholdBytes()) {
     LOG(WARNING) << "Profile data size exceeds "
@@ -1149,7 +1172,24 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
     }
     add_section_info(FileSectionType::kDexFiles, dex_files_section_size, /*inflated_size=*/ 0u);
   }
-
+  // Write the processes section.
+  if (process_section_size != 0u) {
+    SafeBuffer buffer(process_section_size);
+    buffer.WriteUintAndAdvance(dchecked_integral_cast<uint16_t>(processes_.size()));
+    for (const auto& process_info : processes_) {
+      buffer.WriteUintAndAdvance(dchecked_integral_cast<uint16_t>(process_info->name.size()));
+      buffer.WriteAndAdvance(process_info->name.c_str(), process_info->name.size());
+      buffer.WriteUintAndAdvance(process_info->flags.AsUint());
+    }
+    DCHECK_EQ(buffer.GetAvailableBytes(), 0u);
+    if (!buffer.Deflate()) {
+      return false;
+    }
+    if (!WriteBuffer(fd, buffer.Get(), buffer.Size())) {
+      return false;
+    }
+    add_section_info(FileSectionType::kProcesses, buffer.Size(), process_section_size);
+  }
   // Write the extra descriptors section.
   if (extra_descriptors_section_size != 0u) {
     SafeBuffer buffer(extra_descriptors_section_size);
@@ -1181,6 +1221,26 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
       return false;
     }
     add_section_info(FileSectionType::kClasses, buffer.Size(), classes_section_size);
+  }
+
+  // Write the process startup classes section.
+  if (process_startup_classes_section_size != 0u) {
+    SafeBuffer buffer(process_startup_classes_section_size);
+    for (auto&& [process_info, process_index] : ZipCount(processes_)) {
+      for (const std::unique_ptr<DexFileData>& dex_data : info_) {
+        dex_data->WriteProcessStartupClasses(
+            buffer, process_info.get(), dchecked_integral_cast<ProcessIndexType>(process_index));
+      }
+    }
+    if (!buffer.Deflate()) {
+      return false;
+    }
+    if (!WriteBuffer(fd, buffer.Get(), buffer.Size())) {
+      return false;
+    }
+    add_section_info(FileSectionType::kProcessStartupClasses,
+                     buffer.Size(),
+                     process_startup_classes_section_size);
   }
 
   // Write the classes-no-preload section.
@@ -1263,6 +1323,22 @@ bool ProfileCompilationInfo::Save(int fd, bool flush) {
                  << std::to_string(file_offset);
   VLOG(profiler) << "Time to save profile: " << std::to_string(total_time);
   return true;
+}
+
+ProfileCompilationInfo::ProcessInfo* ProfileCompilationInfo::GetOrAddProcess(
+    std::string_view process_key) {
+  DCHECK_LE(process_key.size(), kMaxProcessKeyLength);
+  auto process_index_it = processes_.lower_bound(process_key);
+  if (process_index_it == processes_.end() || (*process_index_it)->name != process_key) {
+    if (processes_.size() >= MaxProcessIndex()) {
+      LOG(ERROR) << "Exceeded the maximum number of processes. Something went wrong";
+      return nullptr;
+    }
+    std::unique_ptr<ProcessInfo> process_info(new (&allocator_) ProcessInfo(process_key));
+    process_index_it = processes_.insert(process_index_it, std::move(process_info));
+  }
+  DCHECK_NE(*process_index_it, nullptr);
+  return process_index_it->get();
 }
 
 ProfileCompilationInfo::DexFileData* ProfileCompilationInfo::GetOrAddDexFileData(
@@ -1548,6 +1624,16 @@ bool ProfileCompilationInfo::VerifyProfileData(const std::vector<const DexFile*>
           CHECK_LT(type_index.index_ - dex_data->num_type_ids, extra_descriptors_.size());
         }
       }
+      // Verify process_to_classes class_ids.
+      for (const auto& [process_info, process_classes] : dex_data->process_to_classes) {
+        for (const dex::TypeIndex& type_index : process_classes) {
+          if (type_index.index_ >= dex_data->num_type_ids) {
+            CHECK_LT(type_index.index_ - dex_data->num_type_ids, extra_descriptors_.size());
+          }
+          // Enforce that every startup class is a member of the dex file's total class set.
+          CHECK(dex_data->ContainsClass(type_index));
+        }
+      }
     }
   }
   return true;
@@ -1746,6 +1832,57 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::ReadDexFilesSe
   return ProfileLoadStatus::kSuccess;
 }
 
+ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::ReadProcessesSection(
+    ProfileSource& source,
+    const FileSectionInfo& section_info,
+    /*out*/ std::string* error) {
+  DCHECK(section_info.GetType() == FileSectionType::kProcesses);
+  SafeBuffer buffer;
+  ProfileLoadStatus status = ReadSectionData(source, section_info, &buffer, error);
+  if (status != ProfileLoadStatus::kSuccess) {
+    return status;
+  }
+
+  ProcessIndexType num_processes;
+  if (!buffer.ReadUintAndAdvance(&num_processes)) {
+    *error = "Error reading number of processes.";
+    return ProfileLoadStatus::kBadData;
+  }
+  if (num_processes >= MaxProcessIndex()) {
+    *error = "Too many processes.";
+    return ProfileLoadStatus::kBadData;
+  }
+
+  for (ProcessIndexType i = 0u; i != num_processes; ++i) {
+    std::string_view process_key_view;
+    if (!buffer.ReadStringAndAdvance(&process_key_view)) {
+      *error += "Error reading process key string.";
+      return ProfileLoadStatus::kBadData;
+    }
+
+    if (process_key_view.size() == 0u || process_key_view.size() > kMaxProcessKeyLength) {
+      *error = "ProcessKey has an invalid size: " + std::to_string(process_key_view.size());
+      return ProfileLoadStatus::kBadData;
+    }
+    ProcessInfo* process_info = GetOrAddProcess(process_key_view);
+    if (process_info == nullptr) {
+      *error = "Too many processes";
+      return ProfileLoadStatus::kBadData;
+    }
+    uint16_t process_flags;
+    if (!buffer.ReadUintAndAdvance(&process_flags)) {
+      *error = "Error reading process flags.";
+      return ProfileLoadStatus::kBadData;
+    }
+    process_info->flags = ProcessFlags(process_flags);
+  }
+  if (buffer.GetAvailableBytes() != 0u) {
+    *error = "Unexpected data at end of processes section.";
+    return ProfileLoadStatus::kBadData;
+  }
+  return ProfileLoadStatus::kSuccess;
+}
+
 ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::ReadExtraDescriptorsSection(
     ProfileSource& source,
     const FileSectionInfo& section_info,
@@ -1829,6 +1966,59 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::ReadClassesSec
     } else {
       status = info_[profile_index]->ReadClasses(
           buffer, extra_descriptors_remap, error, is_no_preload_section);
+    }
+    if (status != ProfileLoadStatus::kSuccess) {
+      return status;
+    }
+  }
+  return ProfileLoadStatus::kSuccess;
+}
+
+ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::ReadProcessStartupClassesSection(
+    ProfileSource& source,
+    const FileSectionInfo& section_info,
+    const dchecked_vector<ProfileIndexType>& dex_profile_index_remap,
+    /*out*/ std::string* error) {
+  DCHECK(section_info.GetType() == FileSectionType::kProcessStartupClasses);
+  SafeBuffer buffer;
+  ProfileLoadStatus status = ReadSectionData(source, section_info, &buffer, error);
+  if (status != ProfileLoadStatus::kSuccess) {
+    return status;
+  }
+  auto process_info_and_index_it = ZipCount(processes_).begin();
+  while (buffer.GetAvailableBytes() != 0u) {
+    ProcessIndexType process_index;
+    if (!buffer.ReadUintAndAdvance(&process_index)) {
+      *error = "Error reading process index in process startup classes section.";
+      return ProfileLoadStatus::kBadData;
+    }
+    if (process_index >= processes_.size()) {
+      *error = "Invalid process index in process startup classes section.";
+      return ProfileLoadStatus::kBadData;
+    }
+    if ((*process_info_and_index_it).second > process_index) {
+      *error = "Processes in process startup classes section are not sorted by process index.";
+      return ProfileLoadStatus::kBadData;
+    }
+    while ((*process_info_and_index_it).second < process_index) {
+      ++process_info_and_index_it;
+    }
+    ProcessInfo* process_info = (*process_info_and_index_it).first.get();
+    DCHECK_EQ((*process_info_and_index_it).second, process_index);
+    ProfileIndexType profile_index;
+    if (!buffer.ReadUintAndAdvance(&profile_index)) {
+      *error = "Error reading profile index in process startup classes section.";
+      return ProfileLoadStatus::kBadData;
+    }
+    if (profile_index >= dex_profile_index_remap.size()) {
+      *error = "Invalid profile index in process startup classes section.";
+      return ProfileLoadStatus::kBadData;
+    }
+    profile_index = dex_profile_index_remap[profile_index];
+    if (profile_index == MaxProfileIndex()) {
+      status = DexFileData::SkipProcessStartupClasses(buffer, error);
+    } else {
+      status = info_[profile_index]->ReadProcessStartupClasses(buffer, error, process_info);
     }
     if (status != ProfileLoadStatus::kSuccess) {
       return status;
@@ -1968,6 +2158,8 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::LoadInternal(
 
   // Process all other sections.
   dchecked_vector<ExtraDescriptorIndex> extra_descriptors_remap;
+  constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
+  uint32_t process_startup_classes_index = kInvalidIndex;  // Cache section index to process last.
   for (uint32_t i = 1u; i != section_count; ++i) {
     const FileSectionInfo& section_info = section_infos[i];
     DCHECK(status == ProfileLoadStatus::kSuccess);
@@ -1975,6 +2167,9 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::LoadInternal(
       case FileSectionType::kDexFiles:
         *error = "Unsupported additional dex files section.";
         status = ProfileLoadStatus::kBadData;
+        break;
+      case FileSectionType::kProcesses:
+        status = ReadProcessesSection(*source, section_info, error);
         break;
       case FileSectionType::kExtraDescriptors:
         status = ReadExtraDescriptorsSection(
@@ -2000,11 +2195,29 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::LoadInternal(
       case FileSectionType::kAggregationCounts:
         // This section is only used on server side.
         break;
+      case FileSectionType::kProcessStartupClasses:
+        if (!info_.empty() && merge_classes) {
+          if (process_startup_classes_index != kInvalidIndex) {
+            *error = "Unsupported additional process startup classes section.";
+            status = ProfileLoadStatus::kBadData;
+            break;
+          }
+          process_startup_classes_index = i;
+        }
+        break;
       default:
         // Unknown section. Skip it. New versions of ART are allowed
         // to add sections that shall be ignored by old versions.
         break;
     }
+    if (status != ProfileLoadStatus::kSuccess) {
+      DCHECK(!error->empty());
+      return status;
+    }
+  }
+  if (process_startup_classes_index != kInvalidIndex && !info_.empty() && merge_classes) {
+    status = ReadProcessStartupClassesSection(
+        *source, section_infos[process_startup_classes_index], dex_profile_index_remap, error);
     if (status != ProfileLoadStatus::kSuccess) {
       DCHECK(!error->empty());
       return status;
@@ -2080,6 +2293,16 @@ bool ProfileCompilationInfo::MergeWith(const ProfileCompilationInfo& other,
     }
   }
 
+  // Then merge processes.
+  for (const auto& other_process : other.processes_) {
+    ProcessInfo* process_ptr = GetOrAddProcess(other_process->name);
+    if (process_ptr == nullptr) {
+      // Too many processes.
+      return false;
+    }
+    process_ptr->flags.Merge(other_process->flags);
+  }
+
   // Merge the actual profile data.
   for (const std::unique_ptr<DexFileData>& other_dex_data : other.info_) {
     DexFileData* dex_data = info_[dex_profile_index_remap[other_dex_data->profile_index]].get();
@@ -2114,6 +2337,20 @@ bool ProfileCompilationInfo::MergeWith(const ProfileCompilationInfo& other,
       // Merge the no-preload classes.
       if (!merge(dex_data->class_set_no_preload, other_dex_data->class_set_no_preload)) {
         return false;
+      }
+      // Merge process to classes mapping.
+      for (const auto& [other_process_info_ptr, other_process_class_set] :
+           other_dex_data->process_to_classes) {
+        ProcessInfo* process_ptr = GetOrAddProcess(other_process_info_ptr->name);
+        if (process_ptr == nullptr) {
+          // Too many Processes, Should not happen
+          return false;
+        }
+        ArenaSet<dex::TypeIndex>& process_classes_set =
+            dex_data->GetOrAddProcessClasses(process_ptr);
+        if (!merge(process_classes_set, other_process_class_set)) {
+          return false;
+        }
       }
     }
 
@@ -2205,6 +2442,15 @@ std::string ProfileCompilationInfo::DumpInfo(const std::vector<const DexFile*>& 
   if (info_.empty()) {
     os << "-empty-";
     return os.str();
+  }
+  if (!processes_.empty()) {
+    os << "processes:";
+    for (const auto& process_info : processes_) {
+      os << "\n\t" << process_info->name
+         << (process_info->flags.HasFlag(ProcessFlags::kForeground) ? " [FOREGROUND]"
+                                                                    : " [BACKGROUND]");
+    }
+    os << "\n";
   }
 
   if (!extra_descriptors_.empty()) {
@@ -2304,6 +2550,19 @@ std::string ProfileCompilationInfo::DumpInfo(const std::vector<const DexFile*>& 
         os << type_index.index_ << ",";
       }
     }
+    if (!processes_.empty()) {
+      os << "\n\tprocess-to-classes-mapping: ";
+      for (const auto& [process_info_ptr, process_classes_set] : dex_data->process_to_classes) {
+        os << "\n\t\t" << process_info_ptr->name << " : ";
+        for (dex::TypeIndex type_index : process_classes_set) {
+          if (dex_file != nullptr) {
+            os << "\n\t\t" << PrettyDescriptor(GetTypeDescriptor(dex_file, type_index));
+          } else {
+            os << type_index.index_ << ",";
+          }
+        }
+      }
+    }
   }
   return os.str();
 }
@@ -2358,6 +2617,20 @@ const ArenaSet<dex::TypeIndex>* ProfileCompilationInfo::GetClassesNoPreload(
   return &dex_data->class_set_no_preload;
 }
 
+const ArenaSet<dex::TypeIndex>* ProfileCompilationInfo::GetProcessStartupClasses(
+    const DexFile& dex_file,
+    std::variant<const ProcessInfo*, std::string_view> process_info,
+    const ProfileSampleAnnotation& annotation) const {
+  const ProcessInfo* proc_info = std::holds_alternative<const ProcessInfo*>(process_info)
+                                     ? std::get<const ProcessInfo*>(process_info)
+                                     : FindProcess(std::get<std::string_view>(process_info));
+  const DexFileData* dex_data = FindDexDataUsingAnnotations(&dex_file, annotation);
+  if (dex_data == nullptr) {
+    return nullptr;
+  }
+  return GetOrNull(dex_data->process_to_classes, proc_info);
+}
+
 bool ProfileCompilationInfo::SameVersion(const ProfileCompilationInfo& other) const {
   return memcmp(version_, other.version_, kProfileVersionSize) == 0;
 }
@@ -2369,6 +2642,10 @@ bool ProfileCompilationInfo::Equals(const ProfileCompilationInfo& other) {
     return false;
   }
   if (info_.size() != other.info_.size()) {
+    return false;
+  }
+  if (!std::ranges::equal(
+          processes_, other.processes_, [](const auto& a, const auto& b) { return *a == *b; })) {
     return false;
   }
   for (size_t i = 0; i < info_.size(); i++) {
@@ -2696,6 +2973,7 @@ bool ProfileCompilationInfo::ProfileFilterFnAcceptAll(
 
 void ProfileCompilationInfo::ClearData() {
   profile_key_map_.clear();
+  processes_.clear();
   info_.clear();
   extra_descriptors_indexes_.clear();
   extra_descriptors_.clear();
@@ -2729,6 +3007,18 @@ uint32_t ProfileCompilationInfo::DexFileData::ClassesDataSize() const {
         sizeof(uint16_t) * class_set.size();  // Type index diffs.
 }
 
+uint32_t ProfileCompilationInfo::DexFileData::ProcessStartupClassesDataSize(
+    ProcessInfo* process_info) const {
+  const ArenaSet<dex::TypeIndex>* process_classes = GetOrNull(process_to_classes, process_info);
+  if (process_classes == nullptr || process_classes->empty()) {
+    return 0u;
+  }
+  return sizeof(ProcessIndexType) +             // Which process
+         sizeof(ProfileIndexType) +             // Which dex file.
+         sizeof(uint16_t) +                     // Number of classes.
+         BitsToBytesRoundUp(class_set.size());  // Bitmap bits over class_set.
+}
+
 uint32_t ProfileCompilationInfo::DexFileData::ClassesNoPreloadDataSize() const {
   return class_set_no_preload.empty()
              ? 0u
@@ -2747,6 +3037,29 @@ void ProfileCompilationInfo::DexFileData::WriteClasses(SafeBuffer& buffer,
   buffer.WriteUintAndAdvance(profile_index);
   buffer.WriteUintAndAdvance(dchecked_integral_cast<uint16_t>(classes.size()));
   WriteClassSet(buffer, classes);
+}
+
+void ProfileCompilationInfo::DexFileData::WriteProcessStartupClasses(
+    SafeBuffer& buffer, ProcessInfo* process_info, ProcessIndexType process_index) const {
+  const ArenaSet<dex::TypeIndex>* process_classes = GetOrNull(process_to_classes, process_info);
+  if (process_classes == nullptr || process_classes->empty()) {
+    return;
+  }
+  buffer.WriteUintAndAdvance(process_index);
+  buffer.WriteUintAndAdvance(profile_index);
+  buffer.WriteUintAndAdvance(dchecked_integral_cast<uint16_t>(class_set.size()));
+  size_t bitmap_byte_size = BitsToBytesRoundUp(class_set.size());
+  size_t bitmap_bit_size = bitmap_byte_size * kBitsPerByte;
+  DCHECK_LE(bitmap_byte_size, buffer.GetAvailableBytes());
+  BitMemoryRegion bitmap(buffer.GetCurrentPtr(), /*bit_start=*/0, bitmap_bit_size);
+  for (auto&& [type_idx, rank] : ZipCount(class_set)) {
+    bool is_startup = process_classes->contains(type_idx);
+    bitmap.StoreBit(rank, is_startup);
+  }
+  // Clear the padding bits.
+  size_t padding_bit_size = bitmap_bit_size - class_set.size();
+  bitmap.StoreBits(/*bit_offset=*/class_set.size(), /*value=*/0u, /*bit_length=*/padding_bit_size);
+  buffer.Advance(bitmap_byte_size);
 }
 
 ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::DexFileData::ReadClasses(
@@ -2799,6 +3112,35 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::DexFileData::R
   return ProfileLoadStatus::kSuccess;
 }
 
+ProfileCompilationInfo::ProfileLoadStatus
+ProfileCompilationInfo::DexFileData::ReadProcessStartupClasses(SafeBuffer& buffer,
+                                                               std::string* error,
+                                                               ProcessInfo* process_info) {
+  uint16_t classes_size;
+  if (!buffer.ReadUintAndAdvance(&classes_size)) {
+    *error = "Error reading process startup classes size.";
+    return ProfileLoadStatus::kBadData;
+  }
+  if (classes_size != class_set.size()) {
+    *error = "Process startup classes size mismatch.";
+    return ProfileLoadStatus::kBadData;
+  }
+  size_t bitmap_byte_size = BitsToBytesRoundUp(classes_size);
+  if (bitmap_byte_size > buffer.GetAvailableBytes()) {
+    *error = "Insufficient available data for process startup classes bitmap.";
+    return ProfileLoadStatus::kBadData;
+  }
+  BitMemoryRegion bitmap(buffer.GetCurrentPtr(), /*bit_start=*/0, classes_size);
+  buffer.Advance(bitmap_byte_size);
+  ArenaSet<dex::TypeIndex>& process_classes = GetOrAddProcessClasses(process_info);
+  for (auto&& [type_index, rank] : ZipCount(class_set)) {
+    if (bitmap.LoadBit(rank)) {
+      process_classes.insert(type_index);
+    }
+  }
+  return ProfileLoadStatus::kSuccess;
+}
+
 ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::DexFileData::SkipClasses(
     SafeBuffer& buffer,
     std::string* error) {
@@ -2808,6 +3150,23 @@ ProfileCompilationInfo::ProfileLoadStatus ProfileCompilationInfo::DexFileData::S
     return ProfileLoadStatus::kBadData;
   }
   size_t following_data_size = static_cast<size_t>(classes_size) * sizeof(uint16_t);
+  if (following_data_size > buffer.GetAvailableBytes()) {
+    *error = "Classes data size to skip exceeds remaining data.";
+    return ProfileLoadStatus::kBadData;
+  }
+  buffer.Advance(following_data_size);
+  return ProfileLoadStatus::kSuccess;
+}
+
+ProfileCompilationInfo::ProfileLoadStatus
+ProfileCompilationInfo::DexFileData::SkipProcessStartupClasses(SafeBuffer& buffer,
+                                                               std::string* error) {
+  uint16_t classes_size;
+  if (!buffer.ReadUintAndAdvance(&classes_size)) {
+    *error = "Error reading process startup classes size to skip.";
+    return ProfileLoadStatus::kBadData;
+  }
+  size_t following_data_size = BitsToBytesRoundUp(classes_size);
   if (following_data_size > buffer.GetAvailableBytes()) {
     *error = "Classes data size to skip exceeds remaining data.";
     return ProfileLoadStatus::kBadData;

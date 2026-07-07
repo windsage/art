@@ -21,6 +21,7 @@
 #include <list>
 #include <set>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "base/arena_containers.h"
@@ -28,9 +29,9 @@
 #include "base/array_ref.h"
 #include "base/atomic.h"
 #include "base/bit_memory_region.h"
+#include "base/calloc_arena_pool.h"
 #include "base/hash_map.h"
 #include "base/hash_set.h"
-#include "base/calloc_arena_pool.h"
 #include "base/mem_map.h"
 #include "base/safe_map.h"
 #include "dex/dex_file-inl.h"
@@ -94,6 +95,7 @@ class ProfileCompilationInfo {
   static constexpr size_t kProfileVersionSize = 4;
   static constexpr uint8_t kIndividualInlineCacheSize = 5;
   static constexpr dex::TypeIndex kNoPreloadMarker{DexFile::kDexNoIndex16};
+  static constexpr uint16_t kMaxProcessKeyLength = 1024;
 
   // Data structures for encoding the offline representation of inline caches.
   // This is exposed as public in order to make it available to dex2oat compilations
@@ -102,6 +104,62 @@ class ProfileCompilationInfo {
   // The type used to manipulate the profile index of dex files.
   // It sets an upper limit to how many dex files a given profile can record.
   using ProfileIndexType = uint16_t;
+
+  // The type used to manipulate the process index of processes.
+  // It sets an upper limit to how many processes a given profile can record.
+  using ProcessIndexType = uint16_t;
+
+  // Flags used to determine properties attributed to processes
+  // Currently supports kForeground to label the processes as Foreground.
+  // Extendable up to 16 bits.
+  class ProcessFlags {
+   public:
+    enum Flag : uint16_t {
+      kNone = 0,
+      kForeground = 1 << 0
+      // Extendable up to 16 bits
+    };
+    ProcessFlags() : flags_(kNone) {}
+    explicit ProcessFlags(uint16_t flag) : flags_(flag) {}
+
+    void AddFlag(Flag flag) { flags_ |= flag; }
+    bool HasFlag(Flag flag) const { return (flags_ & flag) != 0; }
+    void Merge(const ProcessFlags& other) { flags_ |= other.flags_; }
+    uint16_t AsUint() const { return flags_; }
+    bool operator==(const ProcessFlags&) const = default;
+
+   private:
+    uint16_t flags_;
+  };
+
+  // Container for process information.
+  struct ProcessInfo : public DeletableArenaObject<kArenaAllocProfile> {
+    std::string name;
+    ProcessFlags flags;
+    explicit ProcessInfo(std::string_view process_name, ProcessFlags process_flags = ProcessFlags())
+        : name(process_name), flags(process_flags) {}
+    bool operator==(const ProcessInfo& other) const {
+      return name == other.name && flags == other.flags;
+    }
+  };
+
+  // Custom comparator for std::set/map to compare process info by name.
+  struct ProcessNameComparator {
+    using is_transparent = void;
+    bool operator()(const std::unique_ptr<ProcessInfo>& p1,
+                    const std::unique_ptr<ProcessInfo>& p2) const {
+      return p1->name < p2->name;
+    }
+    bool operator()(const std::unique_ptr<ProcessInfo>& p1, std::string_view p2) const {
+      return p1->name < p2;
+    }
+    bool operator()(std::string_view p1, const std::unique_ptr<ProcessInfo>& p2) const {
+      return p1 < p2->name;
+    }
+    bool operator()(const ProcessInfo* p1, const ProcessInfo* p2) const {
+      return p1->name < p2->name;
+    }
+  };
 
   // Encodes a class reference in the profile.
   // The owning dex file is encoded as the index (dex_profile_index) it has in the
@@ -301,6 +359,11 @@ class ProfileCompilationInfo {
     return std::numeric_limits<ProfileIndexType>::max();
   }
 
+  // Returns the maximum value for the process index.
+  static constexpr ProcessIndexType MaxProcessIndex() {
+    return std::numeric_limits<ProcessIndexType>::max();
+  }
+
   // Find a tracked dex file. Returns `MaxProfileIndex()` on failure, whether due to no records
   // for the dex location or profile key, or checksum/num_type_ids/num_method_ids mismatch.
   ProfileIndexType FindDexFile(
@@ -318,6 +381,17 @@ class ProfileCompilationInfo {
     DexFileData* data = GetOrAddDexFileData(&dex_file, annotation);
     return (data != nullptr) ? data->profile_index : MaxProfileIndex();
   }
+
+  // Finds a tracked process. Returns nullptr on failure.
+  ProcessInfo* FindProcess(std::string_view process_key) const {
+    const auto it = processes_.find(process_key);
+    return (it != processes_.end()) ? it->get() : nullptr;
+  }
+
+  // Returns a pointer to the ProcessInfo object for the given process key.
+  // If the process key does not exist, it is added and the new object is returned.
+  // Returns nullptr if the maximum number of processes has been reached.
+  ProcessInfo* GetOrAddProcess(std::string_view process_key);
 
   // Add the given methods to the current profile object.
   //
@@ -342,22 +416,36 @@ class ProfileCompilationInfo {
   // Add a class with the specified `type_index` to the profile. The `type_index`
   // can be either a normal index for a `TypeId` in the dex file, or an artificial
   // type index created by `FindOrCreateTypeIndex()`.
-  void AddClass(ProfileIndexType profile_index, dex::TypeIndex type_index) {
+  // If `process_info` is provided (either as a non-null `ProcessInfo*` or a `std::string_view`
+  // process name), the class is also added to the startup class set for that process.
+  void AddClass(ProfileIndexType profile_index,
+                dex::TypeIndex type_index,
+                std::variant<ProcessInfo*, std::string_view> process_info = nullptr) {
+    ProcessInfo* proc_info = std::holds_alternative<ProcessInfo*>(process_info)
+                                 ? std::get<ProcessInfo*>(process_info)
+                                 : GetOrAddProcess(std::get<std::string_view>(process_info));
     DCHECK_LT(profile_index, info_.size());
     DexFileData* const data = info_[profile_index].get();
     DCHECK(type_index.IsValid());
     DCHECK(type_index.index_ <= data->num_type_ids ||
            type_index.index_ - data->num_type_ids < extra_descriptors_.size());
     data->class_set.insert(type_index);
+    AddClassForProcess(proc_info, data, type_index);
   }
 
   // Add a class with the specified `type_index` to the profile. The `type_index`
   // can be either a normal index for a `TypeId` in the dex file, or an artificial
   // type index created by `FindOrCreateTypeIndex()`.
-  // Returns `true` on success, `false` on failure.
+  // If `process_info` is provided (either as a non-null `ProcessInfo*` or a `std::string_view`
+  // process name), the class is also added to the startup class set for that process. Returns
+  // `true` on success, `false` on failure.
   bool AddClass(const DexFile& dex_file,
                 dex::TypeIndex type_index,
-                const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone) {
+                const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone,
+                std::variant<ProcessInfo*, std::string_view> process_info = nullptr) {
+    ProcessInfo* proc_info = std::holds_alternative<ProcessInfo*>(process_info)
+                                 ? std::get<ProcessInfo*>(process_info)
+                                 : GetOrAddProcess(std::get<std::string_view>(process_info));
     DCHECK(type_index.IsValid());
     DCHECK(type_index.index_ <= dex_file.NumTypeIds() ||
            type_index.index_ - dex_file.NumTypeIds() < extra_descriptors_.size());
@@ -366,6 +454,7 @@ class ProfileCompilationInfo {
       return false;
     }
     data->class_set.insert(type_index);
+    AddClassForProcess(proc_info, data, type_index);
     return true;
   }
 
@@ -403,10 +492,13 @@ class ProfileCompilationInfo {
   }
 
   // Add a class with the specified `descriptor` to the profile.
-  // Returns `true` on success, `false` on failure.
+  // If `process_info` is provided (either as a non-null `ProcessInfo*` or a `std::string_view`
+  // process name), the class is also added to the startup class set for that process. Returns
+  // `true` on success, `false` on failure.
   bool AddClass(const DexFile& dex_file,
                 std::string_view descriptor,
-                const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone);
+                const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone,
+                std::variant<ProcessInfo*, std::string_view> process_info = nullptr);
 
   // Add multiple type ids for classes in a single dex file. Iterator is for type_ids not
   // class_defs.
@@ -505,9 +597,6 @@ class ProfileCompilationInfo {
   // classes if merge_classes is true. This is used for creating the boot profile since
   // we don't want all of the classes to be image classes.
   bool MergeWith(const ProfileCompilationInfo& info, bool merge_classes = true);
-
-  // Merge profile information from the given file descriptor.
-  bool MergeWith(const std::string& filename);
 
   // Save the profile data to the given file descriptor.
   bool Save(int fd, bool flush = false);
@@ -640,6 +729,13 @@ class ProfileCompilationInfo {
       const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone) const;
 
   const ArenaSet<dex::TypeIndex>* GetClassesNoPreload(const DexFile& dex_file) const;
+
+  // Return the set of startup classes for a given dex file and process (specified either by pointer
+  // or process name string), or null if none exist.
+  const ArenaSet<dex::TypeIndex>* GetProcessStartupClasses(
+      const DexFile& dex_file,
+      std::variant<const ProcessInfo*, std::string_view> process_info,
+      const ProfileSampleAnnotation& annotation = ProfileSampleAnnotation::kNone) const;
 
   // Returns true iff both profiles have the same version.
   bool SameVersion(const ProfileCompilationInfo& other) const;
@@ -845,6 +941,7 @@ class ProfileCompilationInfo {
           method_map(std::less<uint16_t>(), allocator->Adapter(kArenaAllocProfile)),
           class_set(std::less<dex::TypeIndex>(), allocator->Adapter(kArenaAllocProfile)),
           class_set_no_preload(std::less<dex::TypeIndex>(), allocator->Adapter(kArenaAllocProfile)),
+          process_to_classes(ProcessNameComparator(), allocator->Adapter(kArenaAllocProfile)),
           num_type_ids(num_types),
           num_method_ids(num_methods),
           bitmap_storage(allocator->Adapter(kArenaAllocProfile)),
@@ -872,14 +969,15 @@ class ProfileCompilationInfo {
     }
 
     bool operator==(const DexFileData& other) const {
-      return checksum == other.checksum &&
-          num_type_ids == other.num_type_ids &&
-          num_method_ids == other.num_method_ids &&
-          method_map == other.method_map &&
-          class_set == other.class_set &&
-          class_set_no_preload == other.class_set_no_preload &&
-          BitMemoryRegion::Equals(method_bitmap, other.method_bitmap) &&
-          is_for_boot_image == other.is_for_boot_image;
+      return checksum == other.checksum && num_type_ids == other.num_type_ids &&
+             num_method_ids == other.num_method_ids && method_map == other.method_map &&
+             class_set == other.class_set && class_set_no_preload == other.class_set_no_preload &&
+             BitMemoryRegion::Equals(method_bitmap, other.method_bitmap) &&
+             is_for_boot_image == other.is_for_boot_image &&
+             std::ranges::equal(
+                 process_to_classes, other.process_to_classes, [](const auto& l, const auto& r) {
+                   return l.first->name == r.first->name && l.second == r.second;
+                 });
     }
 
     // Mark a method as executed at least once.
@@ -929,14 +1027,24 @@ class ProfileCompilationInfo {
     bool ContainsClass(dex::TypeIndex type_index) const;
 
     uint32_t ClassesDataSize() const;
+    // Calculate the size of the rank bitmap stored to represent classes for a specific process.
+    uint32_t ProcessStartupClassesDataSize(ProcessInfo* process_info) const;
     uint32_t ClassesNoPreloadDataSize() const;
     void WriteClasses(SafeBuffer& buffer, bool no_preload) const;
+    void WriteProcessStartupClasses(SafeBuffer& buffer,
+                                    ProcessInfo* process_info,
+                                    ProcessIndexType process_index) const;
     ProfileLoadStatus ReadClasses(
         SafeBuffer& buffer,
         const dchecked_vector<ExtraDescriptorIndex>& extra_descriptors_remap,
         std::string* error,
         bool no_preload_section);
+    // Deserialize the rank bitmap of startup classes required by a specific process.
+    ProfileLoadStatus ReadProcessStartupClasses(SafeBuffer& buffer,
+                                                std::string* error,
+                                                ProcessInfo* process_info);
     static ProfileLoadStatus SkipClasses(SafeBuffer& buffer, std::string* error);
+    static ProfileLoadStatus SkipProcessStartupClasses(SafeBuffer& buffer, std::string* error);
     uint32_t CountStartupClasses() const;
 
     uint32_t MethodsDataSize(/*out*/ uint16_t* method_flags = nullptr,
@@ -966,9 +1074,18 @@ class ProfileCompilationInfo {
     // (usually due to some logic in the class static initializer that should not be shared
     // between processes, e.g. initializing random seed).
     ArenaSet<dex::TypeIndex> class_set_no_preload;
+    // A map from a process info to the set of startup classes used by that process
+    ArenaSafeMap<ProcessInfo*, ArenaSet<dex::TypeIndex>, ProcessNameComparator> process_to_classes;
     // Find the inline caches of the the given method index. Add an empty entry if
     // no previous data is found.
     InlineCacheMap* FindOrAddHotMethod(uint16_t method_index);
+    ArenaSet<dex::TypeIndex>& GetOrAddProcessClasses(ProcessInfo* process_info) {
+      DCHECK(process_info != nullptr);
+      return process_to_classes.GetOrCreate(process_info, [this]() {
+        return ArenaSet<dex::TypeIndex>(std::less<dex::TypeIndex>(),
+                                        allocator_->Adapter(kArenaAllocProfile));
+      });
+    }
     // Num type ids.
     uint32_t num_type_ids;
     // Num method ids.
@@ -1033,6 +1150,13 @@ class ProfileCompilationInfo {
                                dex_file->NumMethodIds());
   }
 
+  void AddClassForProcess(ProcessInfo* process_info, DexFileData* data, dex::TypeIndex type_index) {
+    if (process_info != nullptr) {
+      ArenaSet<dex::TypeIndex>& classes_set = data->GetOrAddProcessClasses(process_info);
+      classes_set.insert(type_index);
+    }
+  }
+
   // Return the dex data associated with the given profile key or null if the profile
   // doesn't contain the key.
   const DexFileData* FindDexData(const std::string& profile_key,
@@ -1079,11 +1203,20 @@ class ProfileCompilationInfo {
       /*out*/ dchecked_vector<ExtraDescriptorIndex>* extra_descriptors_remap,
       /*out*/ std::string* error);
 
+  ProfileLoadStatus ReadProcessesSection(ProfileSource& source,
+                                         const FileSectionInfo& section_info,
+                                         /*out*/ std::string* error);
+
   ProfileLoadStatus ReadClassesSection(
       ProfileSource& source,
       const FileSectionInfo& section_info,
       const dchecked_vector<ProfileIndexType>& dex_profile_index_remap,
       const dchecked_vector<ExtraDescriptorIndex>& extra_descriptors_remap,
+      /*out*/ std::string* error);
+  ProfileLoadStatus ReadProcessStartupClassesSection(
+      ProfileSource& source,
+      const FileSectionInfo& section_info,
+      const dchecked_vector<ProfileIndexType>& dex_profile_index_remap,
       /*out*/ std::string* error);
 
   ProfileLoadStatus ReadMethodsSection(
@@ -1145,6 +1278,9 @@ class ProfileCompilationInfo {
   // over the info_ vector when searching by profile key.
   // The backing storage for the `string_view` is the associated `DexFileData`.
   ArenaSafeMap<const std::string_view, ProfileIndexType> profile_key_map_;
+
+  // Set of process info used to keep track of the processes covered by the profile.
+  ArenaSet<std::unique_ptr<ProcessInfo>, ProcessNameComparator> processes_;
 
   // Additional descriptors for referencing types not present in a dex files's `TypeId`s.
   dchecked_vector<std::string> extra_descriptors_;
