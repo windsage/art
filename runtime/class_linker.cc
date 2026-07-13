@@ -7203,7 +7203,9 @@ void ClassLinker::SetIMTRef(ArtMethod* unimplemented_method,
   }
 }
 
-void ClassLinker::FillIMTAndConflictTables(ObjPtr<mirror::Class> klass) {
+void ClassLinker::FillIMTAndConflictTables(
+    ObjPtr<mirror::Class> klass,
+    const ProfileCompilationInfo* profile_info) {
   DCHECK(klass->ShouldHaveImt()) << klass->PrettyClass();
   DCHECK(!klass->IsTemp()) << klass->PrettyClass();
   ArtMethod* imt_data[ImTable::kSize];
@@ -7219,7 +7221,8 @@ void ClassLinker::FillIMTAndConflictTables(ObjPtr<mirror::Class> klass) {
                        klass,
                        /*create_conflict_tables=*/true,
                        &new_conflict,
-                       &imt_data[0]);
+                       &imt_data[0],
+                       profile_info);
   }
   // Compare the IMT with the super class including the conflict methods. If they are equivalent,
   // we can just use the same pointer.
@@ -7274,13 +7277,44 @@ ImtConflictTable* ClassLinker::CreateImtConflictTable(size_t count, LinearAlloc*
   return CreateImtConflictTable(count, linear_alloc, image_pointer_size_);
 }
 
+// Computes additive weights based on profile hotness flags to establish a strict priority
+// hierarchy: Hot (1000) > Startup (500) > PostStartup (100) > Unprofiled (0).
+// Combined flags (e.g., Hot + Startup = 1500) sort above single-flag entries.
+static uint32_t GetImtMethodWeight(const ProfileCompilationInfo* profile_info, ArtMethod* method)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  DCHECK(profile_info != nullptr);
+  DCHECK(method != nullptr);
+  if (method->IsRuntimeMethod()) {
+    return 0u;
+  }
+  const DexFile* dex_file = method->GetDexFile();
+  if (dex_file == nullptr) {
+    return 0u;
+  }
+  uint32_t method_idx = method->GetDexMethodIndex();
+  ProfileCompilationInfo::MethodHotness hotness =
+      profile_info->GetMethodHotness(MethodReference(dex_file, method_idx));
+  uint32_t weight = 0u;
+  if (hotness.IsHot()) {
+    weight += 1000u;
+  }
+  if (hotness.IsStartup()) {
+    weight += 500u;
+  }
+  if (hotness.IsPostStartup()) {
+    weight += 100u;
+  }
+  return weight;
+}
+
 void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
                                      ArtMethod* unimplemented_method,
                                      ArtMethod* imt_conflict_method,
                                      ObjPtr<mirror::Class> klass,
                                      bool create_conflict_tables,
                                      /*out*/bool* new_conflict,
-                                     /*out*/ArtMethod** imt) {
+                                     /*out*/ArtMethod** imt,
+                                     const ProfileCompilationInfo* profile_info) {
   uint32_t conflict_counts[ImTable::kSize] = {};
   for (size_t i = 0, length = if_table->Count(); i < length; ++i) {
     ObjPtr<mirror::Class> interface = if_table->GetInterface(i);
@@ -7348,6 +7382,17 @@ void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
       }
     }
 
+    // If profile info is available, we sort conflict entries by weight and then fill the conflict
+    // tables with hotter methods first.
+    struct WeightedConflictEntry {
+      ArtMethod* interface_method;
+      ArtMethod* implementation_method;
+      uint32_t weight;
+    };
+    std::vector<std::vector<WeightedConflictEntry>> weighted_conflict_entries;
+    if (profile_info != nullptr) {
+      weighted_conflict_entries.resize(ImTable::kSize);
+    }
     for (size_t i = 0, length = if_table->Count(); i < length; ++i) {
       ObjPtr<mirror::Class> interface = if_table->GetInterface(i);
       ObjPtr<mirror::PointerArray> method_array = if_table->GetMethodArrayOrNull(i);
@@ -7364,10 +7409,36 @@ void ClassLinker::FillIMTFromIfTable(ObjPtr<mirror::IfTable> if_table,
             imt[imt_index] == imt_conflict_method) {
           continue;
         }
+        if (profile_info == nullptr) {
+          ImtConflictTable* table = imt[imt_index]->GetImtConflictTable(image_pointer_size_);
+          const size_t num_entries = table->NumEntries(image_pointer_size_);
+          table->SetInterfaceMethod(num_entries, image_pointer_size_, &interface_method);
+          table->SetImplementationMethod(num_entries, image_pointer_size_, implementation_method);
+        } else {
+          uint32_t weight = std::max(GetImtMethodWeight(profile_info, &interface_method),
+                                     GetImtMethodWeight(profile_info, implementation_method));
+          weighted_conflict_entries[imt_index].push_back(
+              WeightedConflictEntry{&interface_method, implementation_method, weight});
+        }
+      }
+    }
+    if (profile_info != nullptr) {
+      for (size_t imt_index = 0; imt_index < ImTable::kSize; ++imt_index) {
+        auto& entries = weighted_conflict_entries[imt_index];
+        if (entries.empty()) {
+          continue;
+        }
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const WeightedConflictEntry& a, const WeightedConflictEntry& b) {
+                           return a.weight > b.weight;
+                         });
         ImtConflictTable* table = imt[imt_index]->GetImtConflictTable(image_pointer_size_);
-        const size_t num_entries = table->NumEntries(image_pointer_size_);
-        table->SetInterfaceMethod(num_entries, image_pointer_size_, &interface_method);
-        table->SetImplementationMethod(num_entries, image_pointer_size_, implementation_method);
+        for (size_t entry_idx = 0; entry_idx < entries.size(); ++entry_idx) {
+          table->SetInterfaceMethod(
+              entry_idx, image_pointer_size_, entries[entry_idx].interface_method);
+          table->SetImplementationMethod(
+              entry_idx, image_pointer_size_, entries[entry_idx].implementation_method);
+        }
       }
     }
   }
@@ -7934,15 +8005,26 @@ class ClassLinker::LinkMethodsHelper {
 
   ArtMethod* FindNonOverridableMethod(ObjPtr<mirror::Class> klass, ArtMethod& interface_method)
       REQUIRES_SHARED(Locks::mutator_lock_) {
-    ArtMethod* method = klass->FindClassMethod(interface_method.GetNameView(),
-                                               interface_method.GetSignature(),
-                                               kPointerSize);
-    if (method != nullptr && method->IsVirtual() && method->IsPublic()) {
-      DCHECK(method->IsFinal());
-      return method;
-    } else {
-      return nullptr;
+    for (ObjPtr<mirror::Class> current_klass = klass;
+         current_klass != nullptr;
+         current_klass = current_klass->GetSuperClass()) {
+      for (ArtMethod& method : current_klass->GetDeclaredMethodsSlice(kPointerSize)) {
+        if (!method.IsVirtual()) {
+          continue;
+        }
+        DCHECK(!method.IsPrivate());
+        ArtMethod* np_method = method.GetInterfaceMethodIfProxy(kPointerSize);
+        if (np_method->GetNameView() == interface_method.GetNameView() &&
+            np_method->GetSignature() == interface_method.GetSignature()) {
+          if (method.IsPublic()) {
+            DCHECK(method.IsFinal());
+            return &method;
+          }
+          return nullptr;  // Hides superclass method, stop searching.
+        }
+      }
     }
+    return nullptr;
   }
 
 
@@ -8769,6 +8851,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
 
   auto update_imt = [=](size_t imt_index, ArtMethod* implementation)
       REQUIRES_SHARED(Locks::mutator_lock_) {
+    DCHECK(implementation != nullptr);
     // Place method in imt if entry is empty, place conflict otherwise.
     ArtMethod** imt_ptr = &out_imt[imt_index];
     class_linker->SetIMTRef(unimplemented_method,
@@ -8871,6 +8954,7 @@ bool ClassLinker::LinkMethodsHelper<kPointerSize>::FinalizeIfTable(
       ArtMethod* implementation = (vtable_index == ArtMethod::kVTableIndexNonOverridable)
           ? FindNonOverridableMethod(klass.Get(), interface_method)
           : vtable->GetElementPtrSize<ArtMethod*, kPointerSize>(vtable_index);
+      DCHECK(implementation != nullptr);
       method_array->SetElementPtrSize(
           interface_method.GetMethodIndex(), implementation, kPointerSize);
       if (!is_klass_abstract) {
@@ -9188,7 +9272,7 @@ size_t ClassLinker::LinkMethodsHelper<kPointerSize>::AssignVTableIndexes(
           virtual_method = super_vtable_accessor.GetVTableEntry(*it2);
         } else {
           // If not in super's vtable, check if it's implemented by a final method instead.
-          virtual_method = FindNonOverridableMethod(klass->GetSuperClass(), interface_method);
+          virtual_method = FindNonOverridableMethod(super_class, interface_method);
         }
       }
 
@@ -10547,13 +10631,17 @@ ObjPtr<mirror::String> ClassLinker::DoResolveString(dex::StringIndex string_idx,
 }
 
 ObjPtr<mirror::String> ClassLinker::DoLookupString(dex::StringIndex string_idx,
-                                                   ObjPtr<mirror::DexCache> dex_cache) {
+                                                   ObjPtr<mirror::DexCache> dex_cache,
+                                                   bool search_weak_interns_if_accessible) {
   DCHECK(dex_cache != nullptr);
   const DexFile& dex_file = *dex_cache->GetDexFile();
   uint32_t utf16_length;
   const char* utf8_data = dex_file.GetStringDataAndUtf16Length(string_idx, &utf16_length);
-  ObjPtr<mirror::String> string =
-      intern_table_->LookupStrong(Thread::Current(), utf16_length, utf8_data);
+  if (!com::android::art::flags::weak_const_string()) {
+    search_weak_interns_if_accessible = false;  // Weak const-string interns not enabled.
+  }
+  ObjPtr<mirror::String> string = intern_table_->Lookup(
+      Thread::Current(), utf16_length, utf8_data, search_weak_interns_if_accessible);
   if (string != nullptr) {
     dex_cache->SetResolvedString(string_idx, string);
   }

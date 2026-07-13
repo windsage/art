@@ -59,6 +59,7 @@ template<typename T> class LengthPrefixedArray;
 template<class T> class MutableHandle;
 class InternTable;
 class LinearAlloc;
+class ProfileCompilationInfo;
 class OatFile;
 template<class T> class ObjectLock;
 class Runtime;
@@ -282,10 +283,15 @@ class ClassLinker {
                                        Handle<mirror::DexCache> dex_cache)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
-  // Find a String with the given index from the DexFile associated with the given DexCache,
-  // storing the result in the DexCache if found. Return null if not found.
+  // Look up a `String` in the dex cache and intern table.
+  //
+  // Weak interns in the intern table are searched only if requested by
+  // `search_weak_interns_if_accessible` and weak reference access is enabled
+  // but the dex cache lookup can return weak interns, so the caller must be
+  // careful how it uses the result.
   ObjPtr<mirror::String> LookupString(dex::StringIndex string_idx,
-                                      ObjPtr<mirror::DexCache> dex_cache)
+                                      ObjPtr<mirror::DexCache> dex_cache,
+                                      bool search_weak_interns_if_accessible)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Resolve a Type with the given index from the DexFile associated with the given `referrer`,
@@ -775,7 +781,9 @@ class ClassLinker {
 
 
   // Create the IMT and conflict tables for a class.
-  EXPORT void FillIMTAndConflictTables(ObjPtr<mirror::Class> klass)
+  EXPORT void FillIMTAndConflictTables(
+      ObjPtr<mirror::Class> klass,
+      const ProfileCompilationInfo* profile_info = nullptr)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Visit all of the class tables. This is used by dex2oat to allow pruning dex caches.
@@ -1232,7 +1240,8 @@ class ClassLinker {
 
   // Implementation of LookupString() called when the string was not found in the dex cache.
   EXPORT ObjPtr<mirror::String> DoLookupString(dex::StringIndex string_idx,
-                                               ObjPtr<mirror::DexCache> dex_cache)
+                                               ObjPtr<mirror::DexCache> dex_cache,
+                                               bool search_weak_interns_if_accessible)
       REQUIRES_SHARED(Locks::mutator_lock_);
 
   EXPORT ObjPtr<mirror::Class> DoResolveType(dex::TypeIndex type_idx,
@@ -1407,7 +1416,9 @@ class ClassLinker {
                           ObjPtr<mirror::Class> klass,
                           bool create_conflict_tables,
                           /*out*/bool* new_conflict,
-                          /*out*/ArtMethod** imt) REQUIRES_SHARED(Locks::mutator_lock_);
+                          /*out*/ArtMethod** imt,
+                          const ProfileCompilationInfo* profile_info = nullptr)
+      REQUIRES_SHARED(Locks::mutator_lock_);
 
   ObjPtr<mirror::IfTable> GetArrayIfTable() REQUIRES_SHARED(Locks::mutator_lock_);
   LengthPrefixedArray<ArtField>* GetEmptyFieldArray() REQUIRES_SHARED(Locks::mutator_lock_);
