@@ -26,8 +26,11 @@
 #include "base/common_art_test.h"
 #include "base/unix_file/fd_file.h"
 #include "com_android_art_rw_flags.h"
+#include "dex/class_accessor-inl.h"
+#include "dex/code_item_accessors-inl.h"
 #include "dex/dex_file.h"
 #include "dex/dex_file_loader.h"
+#include "dex/dex_instruction-inl.h"
 #include "dex/method_reference.h"
 #include "dex/type_reference.h"
 #include "gmock/gmock.h"
@@ -1266,11 +1269,12 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoading) {
   ProfileCompilationInfo loaded_info;
 
   // Filter out dex locations. Keep only dex_location1 and dex_location3.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [&dex1 = dex1, &dex3 = dex3](const std::string& dex_location, uint32_t checksum) -> bool {
-          return (dex_location == dex1->GetLocation() && checksum == dex1->GetLocationChecksum())
-              || (dex_location == dex3->GetLocation() && checksum == dex3->GetLocationChecksum());
-        };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [&dex1 = dex1, &dex3 = dex3](
+                                                              const art::DexLocation& dex_location,
+                                                              uint32_t checksum) -> bool {
+    return (dex_location == dex1->GetLocation() && checksum == dex1->GetLocationChecksum()) ||
+           (dex_location == dex3->GetLocation() && checksum == dex3->GetLocationChecksum());
+  };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
   // Verify that we filtered out locations during load.
@@ -1321,8 +1325,8 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingRemoveAll) {
   ProfileCompilationInfo loaded_info;
 
   // Remove all elements.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [](const std::string&, uint32_t) -> bool { return false; };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [](const art::DexLocation&,
+                                                             uint32_t) -> bool { return false; };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
   // Verify that we filtered out everything.
@@ -1351,8 +1355,8 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingKeepAll) {
   ProfileCompilationInfo loaded_info;
 
   // Keep all elements.
-  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [](const std::string&, uint32_t) -> bool { return true; };
+  ProfileCompilationInfo::ProfileLoadFilterFn filter_fn = [](const art::DexLocation&,
+                                                             uint32_t) -> bool { return true; };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
 
 
@@ -1399,14 +1403,12 @@ TEST_F(ProfileCompilationInfoTest, FilteredLoadingWithClasses) {
   ASSERT_TRUE(saved_info.Save(GetFd(profile)));
   ASSERT_EQ(0, profile.GetFile()->Flush());
 
-
   // Filter out dex locations: keep only `dex2_1000->GetLocation()`.
   ProfileCompilationInfo loaded_info;
   ProfileCompilationInfo::ProfileLoadFilterFn filter_fn =
-      [dex2_1000](const std::string& dex_location, uint32_t checksum) -> bool {
-          return dex_location == dex2_1000->GetLocation() &&
-                 checksum == dex2_1000->GetLocationChecksum();
-        };
+      [dex2_1000](const art::DexLocation& dex_location, uint32_t checksum) -> bool {
+    return dex_location == dex2_1000->GetLocation() && checksum == dex2_1000->GetLocationChecksum();
+  };
   ASSERT_TRUE(loaded_info.Load(GetFd(profile), true, filter_fn));
   EXPECT_EQ(1000u, loaded_info.GetNumberOfStartupClasses(0));
 
@@ -2499,6 +2501,61 @@ TEST_F_WITH_FLAGS(ProfileCompilationInfoTest,
                                   dex::TypeIndex(19))));
   EXPECT_THAT(bar_classes,
               Pointee(ElementsAre(dex::TypeIndex(2), dex::TypeIndex(10), dex::TypeIndex(18))));
+}
+
+TEST_F(ProfileCompilationInfoTest, IgnoreNonInvokeInlineCachePc) {
+  std::string filename = GetTestDexFileName("MultiDex");
+  std::vector<std::unique_ptr<const DexFile>> dex_files = OpenDexFiles(filename.c_str());
+  ASSERT_EQ(dex_files.size(), 2u);
+  // classes2.dex (which contains LSecond;)
+  const DexFile* dex_file = dex_files[1].get();
+
+  // Verify that Method 1 (Second.getSecond()) has PC 0 as a non-invoke instruction (CONST_STRING)
+  // with a VRegB that is out-of-bounds of Method IDs (5 >= 3).
+  ASSERT_EQ(dex_file->NumMethodIds(), 3u);
+  // LSecond;
+  const dex::ClassDef& class_def = dex_file->GetClassDef(0);
+  ClassAccessor class_accessor(*dex_file, class_def);
+  const ClassAccessor::Method* target_method = nullptr;
+  auto methods_range = class_accessor.GetMethods();
+  auto methods_it = methods_range.begin();
+  if (methods_it != methods_range.end()) {
+    // Skip constructor Second.<init>() (index 0)
+    ++methods_it;
+    if (methods_it != methods_range.end()) {
+      // Second.getSecond() (index 1)
+      target_method = &(*methods_it);
+    }
+  }
+  ASSERT_NE(target_method, nullptr);
+  const ClassAccessor::Method& method = *target_method;
+  ASSERT_EQ(method.GetIndex(), 1u);
+  CodeItemInstructionAccessor accessor(*dex_file, method.GetCodeItem());
+  ASSERT_TRUE(accessor.HasCodeItem());
+  // PC 0
+  const Instruction& inst = accessor.InstructionAt(0);
+  ASSERT_EQ(inst.Opcode(), Instruction::CONST_STRING);
+  ASSERT_EQ(inst.VRegB(), 5u);
+
+  // Construct a profile with an inline cache at PC 0 pointing to LSecond;
+  ProfileCompilationInfo info;
+  std::vector<ProfileInlineCache> inline_caches;
+  // LSecond;
+  std::vector<TypeReference> types = {TypeReference(dex_file, dex::TypeIndex(0))};
+  inline_caches.push_back(ProfileInlineCache(/*dex_pc=*/ 0, /*missing_types=*/ false, types));
+
+  ASSERT_TRUE(AddMethod(&info, dex_file, /*method_idx=*/ 1, inline_caches));
+
+  // Extract profile data
+  std::unique_ptr<FlattenProfileData> flatten_data = info.ExtractProfileData(dex_files);
+  ASSERT_NE(flatten_data, nullptr);
+
+  // Verify that the inline cache at PC 0 was ignored (meaning the method metadata has empty inline
+  // cache map)
+  const SafeMap<MethodReference, ItemMetadata>& methods = flatten_data->GetMethodData();
+  auto m_it = methods.find(MethodReference(dex_file, 1));
+  ASSERT_TRUE(m_it != methods.end());
+  EXPECT_TRUE(m_it->second.GetInlineCache().empty());
 }
 
 }  // namespace art
