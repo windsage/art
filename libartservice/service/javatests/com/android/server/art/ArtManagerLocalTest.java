@@ -1796,9 +1796,7 @@ public class ArtManagerLocalTest {
         when(notificationForPid1000.wait(anyInt())).thenReturn(true);
         when(notificationForPid1001.wait(anyInt())).thenReturn(true);
 
-        assertThat(mArtManagerLocal.flushProfiles(
-                           mSnapshot, PKG_NAME_1, false /* includeCachedProcesses */))
-                .isTrue();
+        assertThat(mArtManagerLocal.flushProfiles(mSnapshot, PKG_NAME_1)).isTrue();
 
         InOrder inOrder = inOrder(mInjector, notificationForPid1000, notificationForPid1001);
         inOrder.verify(mInjector).kill(1000 /* pid */, OsConstants.SIGUSR1);

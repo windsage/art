@@ -706,7 +706,6 @@ class Runtime {
   void SetHiddenApiExemptions(const std::vector<std::string>& exemptions) {
     hidden_api_exemptions_ = exemptions;
     if (hidden_api_exemptions_are_set_) {
-      GetMetrics()->HiddenApiExemptionsOverwrite()->AddOne();
       LOG(WARNING) << "VMRuntime.setHiddenApiExemptions() was called more than once. In a future"
                    << " Android release that will either be no-op or throw an exception. If you"
                    << " believe that there are no alternative APIs for your use case, please see"
@@ -964,7 +963,9 @@ class Runtime {
 
   EXPORT RuntimeCallbacks* GetRuntimeCallbacks();
 
-  bool HasLoadedPlugins() const;
+  bool HasLoadedPlugins() const {
+    return !plugins_.empty();
+  }
 
   void InitThreadGroups(Thread* self);
 
