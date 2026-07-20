@@ -1124,6 +1124,7 @@ bool JitCodeCache::Reserve(Thread* self,
                            ArtMethod* method,
                            /*out*/ArrayRef<const uint8_t>* reserved_code,
                            /*out*/ArrayRef<const uint8_t>* reserved_data) {
+  DCHECK(region->HasCodeMapping());
   code_size = OatQuickMethodHeader::InstructionAlignedSize() + code_size;
   size_t data_size = RoundUp(ComputeRootTableSize(number_of_roots) + stack_map_size, sizeof(void*));
 
@@ -1668,7 +1669,7 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
     self->AllowThreadSuspension();
 
     const DexFile* dex_file = method->GetDexFile();
-    const std::string base_location = DexFileLoader::GetBaseLocation(dex_file->GetLocation());
+    const std::string base_location = dex_file->GetLocation().Base();
     if (!ContainsElement(dex_base_locations, base_location)) {
       // Skip dex files which are not profiled.
       continue;
@@ -1730,7 +1731,7 @@ void JitCodeCache::GetProfiledMethods(const std::set<std::string>& dex_base_loca
           continue;
         }
         if (ContainsElement(dex_base_locations,
-                            DexFileLoader::GetBaseLocation(class_dex_file->GetLocation()))) {
+                            class_dex_file->GetLocation().Base())) {
           // Only consider classes from the same apk (including multidex).
           profile_classes.emplace_back(/*ProfileMethodInfo::ProfileClassReference*/
               class_dex_file, type_index);
@@ -2025,6 +2026,12 @@ void JitCodeCache::PostForkChildAction(bool is_system_server, bool is_zygote) {
     const MemMap* exec_pages = private_region_.GetExecPages();
     runtime->AddGeneratedCodeRange(exec_pages->Begin(), exec_pages->Size());
   }
+}
+
+void JitCodeCache::PostPerfettoForkChildAction(Thread* self) {
+  MutexLock mu(self, *Locks::jit_lock_);
+  shared_region_.ResetWritableMappings();
+  private_region_.ResetWritableMappings();
 }
 
 JitMemoryRegion* JitCodeCache::GetCurrentRegion() {
