@@ -49,6 +49,8 @@
 #include "metrics/reporter.h"
 #include "obj_ptr.h"
 #include "process_state.h"
+#include "quick/quick_method_frame_info.h"
+#include "reflective_value_visitor.h"
 #include "runtime_stats.h"
 
 namespace art HIDDEN {
@@ -116,8 +118,6 @@ class NullPointerHandler;
 class OatFileAssistantBaseTest;
 class OatFileManager;
 class Plugin;
-class QuickMethodFrameInfo;
-class ReflectiveValueVisitor;
 struct RuntimeArgumentMap;
 class RuntimeCallbacks;
 class SignalCatcher;
@@ -498,7 +498,10 @@ class Runtime {
   // Helper for visiting reflective targets with lambdas for both field and method reflective
   // targets.
   template <typename FieldVis, typename MethodVis>
-  void VisitReflectiveTargets(FieldVis&& fv, MethodVis&& mv) REQUIRES(Locks::mutator_lock_);
+  void VisitReflectiveTargets(FieldVis&& fv, MethodVis&& mv) REQUIRES(Locks::mutator_lock_) {
+    FunctionReflectiveValueVisitor frvv(fv, mv);
+    VisitReflectiveTargets(&frvv);
+  }
 
   // Returns a special method that calls into a trampoline for runtime method resolution
   ArtMethod* GetResolutionMethod();
@@ -703,7 +706,6 @@ class Runtime {
   void SetHiddenApiExemptions(const std::vector<std::string>& exemptions) {
     hidden_api_exemptions_ = exemptions;
     if (hidden_api_exemptions_are_set_) {
-      GetMetrics()->HiddenApiExemptionsOverwrite()->AddOne();
       LOG(WARNING) << "VMRuntime.setHiddenApiExemptions() was called more than once. In a future"
                    << " Android release that will either be no-op or throw an exception. If you"
                    << " believe that there are no alternative APIs for your use case, please see"
@@ -961,7 +963,9 @@ class Runtime {
 
   EXPORT RuntimeCallbacks* GetRuntimeCallbacks();
 
-  bool HasLoadedPlugins() const;
+  bool HasLoadedPlugins() const {
+    return !plugins_.empty();
+  }
 
   void InitThreadGroups(Thread* self);
 

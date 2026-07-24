@@ -100,17 +100,13 @@ using android::base::StringPrintf;  // NOLINT - StringPrintf is actually used
 #endif
 }
 
-ScopedFlock LockedFile::DupOf(const int fd,
-                              const std::string& path,
-                              const bool read_only_mode,
-                              bool block,
-                              std::string* error_msg) {
+ScopedFlock LockedFile::DupOf(const int fd, const std::string& path,
+                              const bool read_only_mode, std::string* error_msg) {
 #ifdef _WIN32
   // TODO: implement file locking for Windows.
   UNUSED(fd);
   UNUSED(path);
   UNUSED(read_only_mode);
-  UNUSED(block);
   *error_msg = "flock is unsupported on Windows.";
   return nullptr;
 #else
@@ -126,8 +122,7 @@ ScopedFlock LockedFile::DupOf(const int fd,
                               locked_file->GetPath().c_str(), strerror(errno));
     return nullptr;
   }
-  int operation = block ? LOCK_EX : (LOCK_EX | LOCK_NB);
-  if (0 != TEMP_FAILURE_RETRY(flock(locked_file->Fd(), operation))) {
+  if (0 != TEMP_FAILURE_RETRY(flock(locked_file->Fd(), LOCK_EX))) {
     *error_msg = StringPrintf(
         "Failed to lock file '%s': %s", locked_file->GetPath().c_str(), strerror(errno));
     return nullptr;

@@ -642,7 +642,7 @@ std::string ProfileCompilationInfo::GetProfileDexFileAugmentedKey(
 
 // Returns the basename of the location (e.g. "base.apk" from "/dir/base.apk").
 std::string_view ProfileCompilationInfo::GetLocationBasename(std::string_view base_location) {
-  DCHECK(DexLocation(base_location).IsPrimary());
+  DCHECK(!DexFileLoader::IsMultiDexLocation(DexLocation(base_location)));
   size_t last_sep_index = base_location.find_last_of('/');
   return base_location.substr(last_sep_index == std::string_view::npos ? 0 : last_sep_index + 1);
 }
@@ -653,7 +653,7 @@ std::string_view ProfileCompilationInfo::GetLocationBasename(std::string_view ba
 // collide with other entries.
 std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(std::string_view base_location,
                                                              std::string_view entry_name) {
-  DCHECK(DexLocation(base_location).IsPrimary());
+  DCHECK(!DexFileLoader::IsMultiDexLocation(DexLocation(base_location)));
   std::string_view filename = GetLocationBasename(base_location);
   if (entry_name.empty() || entry_name == "classes.dex" || entry_name == "0") {
     return std::string(filename);  // No suffix for the first dex file. It is implicit.
@@ -664,14 +664,15 @@ std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(std::string_view ba
 std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(const DexFile* dex_file) {
   DCHECK(dex_file != nullptr);
   const DexLocation& location = dex_file->GetLocation();
-  size_t index = location.Index();
+  size_t index = DexFileLoader::SplitMultiDexLocation(location.ToString()).second;
   if (dex_file->HasDexContainer()) {
     // Use the new "!1" syntax for container dex files, since just the zip entry name isn't unique.
-    return GetProfileDexFileBaseKey(location.Base(), std::to_string(index));
+    return GetProfileDexFileBaseKey(DexFileLoader::GetBaseLocation(location),
+                                    std::to_string(index));
   } else {
     // Use the old "!classes2.dex" syntax for backwards compatibility.
     return GetProfileDexFileBaseKey(
-        location.Base(),
+        DexFileLoader::GetBaseLocation(location),
         index == 0 ? "" : DexFileLoader::GetMultiDexZipEntryName(index));
   }
 }
@@ -794,42 +795,28 @@ bool ProfileCompilationInfo::Load(const std::string& filename, bool clear_if_inv
     return false;
   }
 
-  bool clear_file_if_invalid = clear_if_invalid && !HasArtService();
-  int flags = clear_file_if_invalid ? O_RDWR : O_RDONLY;
-#ifndef _WIN32
-  flags |= O_NOFOLLOW | O_CLOEXEC;
+#ifdef _WIN32
+  int flags = O_RDWR;
+#else
+  int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
 #endif
+  // There's no need to fsync profile data right away. We get many chances
+  // to write it again in case something goes wrong. We can rely on a simple
+  // close(), no sync, and let to the kernel decide when to write to disk.
+  ScopedFlock profile_file =
+      LockedFile::Open(filename.c_str(), flags, /*block=*/false, &error);
 
-  // There's no need to fsync profile data right away. We get many chances to write it again in case
-  // something goes wrong. We can rely on a simple close(), no sync, and let to the kernel decide
-  // when to write to disk.
-  std::unique_ptr<File> profile_file(
-      OS::OpenFileWithFlags(filename.c_str(), flags, /*auto_flush=*/false));
-  if (profile_file == nullptr) {
+  if (profile_file.get() == nullptr) {
     if (clear_if_invalid && errno == ENOENT) {
       return true;
     }
-    PLOG(WARNING) << "Couldn't open the profile file " << filename;
+    LOG(WARNING) << "Couldn't lock the profile file " << filename << ": " << error;
     return false;
   }
-  profile_file->MarkUnchecked();
 
-  ScopedFlock scoped_flock = nullptr;
-  if (!HasArtService()) {
-    // Prior to U, SELinux policy doesn't allow apps to create profile files.
-    // Additionally, when installd is being used for dexopt, it acquires a flock when working on a
-    // profile. It's unclear to us whether the flock means that the file at the fd shouldn't change
-    // or that the file at the path shouldn't change, especially when the installd code is modified
-    // by partners. Therefore, we fall back to using a flock as well just to be safe.
-    scoped_flock = LockedFile::DupOf(
-        profile_file->Fd(), filename, !clear_file_if_invalid, /*block=*/true, &error);
-    if (scoped_flock == nullptr) {
-      LOG(WARNING) << error;
-      return false;
-    }
-  }
+  int fd = profile_file->Fd();
 
-  ProfileLoadStatus status = LoadInternal(profile_file->Fd(), &error);
+  ProfileLoadStatus status = LoadInternal(fd, &error);
   if (status == ProfileLoadStatus::kSuccess) {
     return true;
   }
@@ -843,8 +830,7 @@ bool ProfileCompilationInfo::Load(const std::string& filename, bool clear_if_inv
     // Clear in memory data.
     ClearData();
 
-    DCHECK_IMPLIES(clear_file_if_invalid, scoped_flock != nullptr);
-    if (!clear_file_if_invalid || profile_file->ClearContent()) {
+    if (HasArtService() || profile_file->ClearContent()) {
       return true;
     } else {
       PLOG(WARNING) << "Could not clear profile file: " << filename;
@@ -873,7 +859,7 @@ bool ProfileCompilationInfo::Save(const std::string& filename,
     return SaveFallback(filename, bytes_written, flush);
   }
 
-  std::string tmp_filename = filename + kProfileTempSuffix.data();
+  std::string tmp_filename = filename + ".XXXXXX.tmp";
   // mkstemps creates the file with permissions 0600, which is the desired permissions, so there's
   // no need to chmod.
   android::base::unique_fd fd(mkostemps(tmp_filename.data(), /*suffixlen=*/4, O_CLOEXEC));
@@ -1574,7 +1560,7 @@ bool ProfileCompilationInfo::Load(
   if (status == ProfileLoadStatus::kSuccess) {
     return true;
   } else {
-    LOG(WARNING) << ART_FORMAT("Error when reading profile fd={}: {}", fd, error);
+    LOG(WARNING) << "Error when reading profile: " << error;
     return false;
   }
 }
@@ -2489,7 +2475,7 @@ std::string ProfileCompilationInfo::DumpInfo(const std::vector<const DexFile*>& 
       // Replace the (empty) multidex suffix of the first key with a substitute for easier reading.
       std::string base_key = GetBaseKeyFromAugmentedKey(dex_data->profile_key);
       DexLocation multidex = DexLocation(base_key);
-      std::string filename = multidex.Base();
+      std::string filename = DexFileLoader::GetBaseLocation(multidex);
       if (filename.size() == base_key.size()) {
         os << kFirstDexFileKeySubstitute;
       } else {
@@ -2943,8 +2929,8 @@ bool ProfileCompilationInfo::UpdateProfileKeys(
         if (dex_file->GetHeader().HasDexContainer()) {
           // DEX v41 introduces dex containers, which store multipe dex files per zip entry.
           // This means the ZIP CRC32 alone isn't unique, so also check the location suffix.
-          if (DexLocation(old_base_key).Index() !=
-              DexLocation(new_base_key).Index()) {
+          if (DexFileLoader::SplitMultiDexLocation(old_base_key).second !=
+              DexFileLoader::SplitMultiDexLocation(new_base_key).second) {
             continue;
           }
         }

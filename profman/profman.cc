@@ -40,6 +40,7 @@
 #include "base/dumpable.h"
 #include "base/logging.h"  // For InitLogging.
 #include "base/mem_map.h"
+#include "base/scoped_flock.h"
 #include "base/stl_util.h"
 #include "base/time_utils.h"
 #include "base/unix_file/fd_file.h"
@@ -540,17 +541,29 @@ class ProfMan final {
           } else {
             std::string base_key =
                 ProfileCompilationInfo::GetBaseKeyFromAugmentedKey(dex_location.ToString());
-            std::string base_location = DexLocation(base_key).Base();
+            std::string base_location = DexFileLoader::GetBaseLocation(DexLocation(base_key));
             return profile_filter_keys.count(ProfileFilterKey(base_location, checksum)) != 0;
           }
         };
 
-    return ProfileAssistant::ProcessProfiles(profile_files_,
-                                             profile_files_fd_,
-                                             reference_profile_file_,
-                                             reference_profile_file_fd_,
-                                             filter_fn,
-                                             profile_assistant_options_);
+    ProfmanResult::ProcessingResult result;
+
+    if (reference_profile_file_.empty()) {
+      // The file doesn't need to be flushed here (ProcessProfiles will do it)
+      // so don't check the usage.
+      File file(reference_profile_file_fd_, false);
+      result = ProfileAssistant::ProcessProfiles(profile_files_fd_,
+                                                 reference_profile_file_fd_,
+                                                 filter_fn,
+                                                 profile_assistant_options_);
+      CloseAllFds(profile_files_fd_, "profile_files_fd_");
+    } else {
+      result = ProfileAssistant::ProcessProfiles(profile_files_,
+                                                 reference_profile_file_,
+                                                 filter_fn,
+                                                 profile_assistant_options_);
+    }
+    return result;
   }
 
   bool GetProfileFilterKeyFromApks(std::set<ProfileFilterKey>* profile_filter_keys) {
@@ -683,15 +696,22 @@ class ProfMan final {
   std::unique_ptr<const ProfileCompilationInfo> LoadProfile(const std::string& filename,
                                                             int fd,
                                                             bool for_boot_image) {
-    std::unique_ptr<ProfileCompilationInfo> info(new ProfileCompilationInfo(for_boot_image));
     if (!filename.empty()) {
-      if (!info->Load(filename, /*clear_if_invalid=*/false)) {
+#ifdef _WIN32
+      int flags = O_RDWR;
+#else
+      int flags = O_RDWR | O_CLOEXEC;
+#endif
+      fd = open(filename.c_str(), flags);
+      if (fd < 0) {
+        PLOG(ERROR) << "Cannot open " << filename;
         return nullptr;
       }
-    } else {
-      if (!info->Load(fd)) {
-        return nullptr;
-      }
+    }
+    std::unique_ptr<ProfileCompilationInfo> info(new ProfileCompilationInfo(for_boot_image));
+    if (!info->Load(fd)) {
+      LOG(ERROR) << "Cannot load profile info from fd=" << fd << "\n";
+      return nullptr;
     }
     return info;
   }
@@ -708,6 +728,7 @@ class ProfMan final {
       info = LoadProfile(filename, fd, /*for_boot_image=*/ true);
     }
     if (info == nullptr) {
+      LOG(ERROR) << "Cannot load profile info from filename=" << filename << " fd=" << fd;
       return -1;
     }
     *dump += banner + "\n" + info->DumpInfo(MakeNonOwningPointerVector(*dex_files)) + "\n";
@@ -1929,6 +1950,15 @@ class ProfMan final {
     int fd;
     ParseUintOption(raw_option, option_prefix, &fd);
     fds->push_back(fd);
+  }
+
+  static void CloseAllFds(const std::vector<int>& fds, const char* descriptor) {
+    for (size_t i = 0; i < fds.size(); i++) {
+      if (close(fds[i]) < 0) {
+        PLOG(WARNING) << "Failed to close descriptor for "
+            << descriptor << " at index " << i << ": " << fds[i];
+      }
+    }
   }
 
   void LogCompletionTime() {

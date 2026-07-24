@@ -32,7 +32,6 @@
 #include "base/macros.h"
 #include "base/mutex.h"
 #include "base/pointer_size.h"
-#include "base/safe_map.h"
 #include "dex/class_accessor.h"
 #include "dex/dex_file_types.h"
 #include "gc_root.h"
@@ -42,6 +41,7 @@
 #include "mirror/class.h"
 #include "mirror/object.h"
 #include "oat/jni_stub_hash_map.h"
+#include "oat/oat_file.h"
 #include "verifier/verifier_enums.h"
 
 namespace art HIDDEN {

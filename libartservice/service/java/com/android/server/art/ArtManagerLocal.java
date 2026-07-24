@@ -1388,11 +1388,11 @@ public final class ArtManagerLocal {
      */
     @Hide
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    public boolean flushProfiles(@NonNull PackageManagerLocal.FilteredSnapshot snapshot,
-            @NonNull String packageName, boolean includeCachedProcesses) {
+    public boolean flushProfiles(
+            @NonNull PackageManagerLocal.FilteredSnapshot snapshot, @NonNull String packageName) {
         PackageState pkgState = Utils.getPackageStateOrThrow(snapshot, packageName);
-        List<RunningAppProcessInfo> infoList = Utils.getRunningProcessInfoForPackage(
-                mInjector.getActivityManager(), pkgState, includeCachedProcesses);
+        List<RunningAppProcessInfo> infoList =
+                Utils.getRunningProcessInfoForPackage(mInjector.getActivityManager(), pkgState);
 
         try (var pin = mInjector.createArtdPin()) {
             boolean success = true;
@@ -1404,8 +1404,7 @@ public final class ArtManagerLocal {
                         mInjector.getArtd().initProfileSaveNotification(profilePath, info.pid);
 
                 // Check if the process is still there.
-                if (!Utils.getRunningProcessInfoForPackage(
-                                  mInjector.getActivityManager(), pkgState, includeCachedProcesses)
+                if (!Utils.getRunningProcessInfoForPackage(mInjector.getActivityManager(), pkgState)
                                 .stream()
                                 .anyMatch(running_info -> running_info.pid == info.pid)) {
                     continue;

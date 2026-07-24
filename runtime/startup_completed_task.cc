@@ -20,7 +20,6 @@
 
 #include "base/systrace.h"
 #include "class_linker.h"
-#include "base/compiler_filter.h"
 #include "gc/heap.h"
 #include "gc/scoped_gc_critical_section.h"
 #include "gc/space/image_space.h"
