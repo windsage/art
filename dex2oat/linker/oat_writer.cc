@@ -549,7 +549,7 @@ bool OatWriter::AddVdexDexFilesSource(const VdexFile& vdex_file, const char* loc
       return false;
     }
     // We used `zipped_dex_file_locations_` to keep the strings in memory.
-    std::string multidex_location = DexFileLoader::GetMultiDexLocation(location, i);
+    DexLocation multidex_location(location, i);
     if (!AddRawDexFileSource(storage,
                              current_dex_data,
                              multidex_location.c_str(),
@@ -1866,6 +1866,11 @@ class OatWriter::WriteCodeMethodVisitor : public OrderedMethodVisitor {
             }
             case LinkerPatch::Type::kCheckCastStub: {
               writer_->relative_patcher_->PatchCheckCastStub(
+                  &patched_code_, patch, offset_ + literal_offset);
+              break;
+            }
+            case LinkerPatch::Type::kClinitCheckStub: {
+              writer_->relative_patcher_->PatchClinitCheckStub(
                   &patched_code_, patch, offset_ + literal_offset);
               break;
             }

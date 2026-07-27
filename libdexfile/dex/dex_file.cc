@@ -28,6 +28,7 @@
 #include <sstream>
 #include <type_traits>
 
+#include "android-base/parseint.h"
 #include "android-base/stringprintf.h"
 #include "base/hiddenapi_domain.h"
 #include "base/leb128.h"
@@ -43,6 +44,51 @@
 namespace art {
 
 using android::base::StringPrintf;
+
+DexLocation::DexLocation(std::string_view base_location, size_t index) {
+  DCHECK(DexLocation(base_location).IsPrimary());
+  if (index == 0) {
+    data_ = std::string(base_location);
+  } else {
+    data_ = StringPrintf("%s%c%zu",
+                         std::string(base_location).c_str(),
+                         kSeparator,
+                         index);
+  }
+}
+
+std::string_view DexLocation::Base(std::string_view location) {
+  size_t pos = location.rfind(kSeparator);
+  if (pos == std::string_view::npos) {
+    return location;
+  }
+  return location.substr(0, pos);
+}
+
+size_t DexLocation::Index(std::string_view location) {
+  size_t pos = location.rfind(kSeparator);
+  if (pos == std::string_view::npos) {
+    return 0;
+  }
+  std::string_view suffix = location.substr(pos + 1);
+  uint32_t index = 0;
+  if (suffix.starts_with("classes") && suffix.ends_with(".dex")) {
+    constexpr size_t kClassesSize = std::string_view("classes").size();
+    constexpr size_t kDexSize = std::string_view(".dex").size();
+    std::string_view index_str = suffix.substr(kClassesSize,
+                                               suffix.size() - kClassesSize - kDexSize);
+    if (index_str.empty()) {
+      return 0;
+    }
+    if (android::base::ParseUint(std::string(index_str).c_str(), &index)) {
+      return (index == 0) ? 0 : index - 1;
+    }
+  } else if (android::base::ParseUint(std::string(suffix).c_str(), &index)) {
+    return index;
+  }
+  DCHECK(false) << "Failed to parse multidex location: " << location;
+  return 0;
+}
 
 using dex::CallSiteIdItem;
 using dex::ClassDef;

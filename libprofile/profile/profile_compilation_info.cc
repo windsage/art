@@ -642,7 +642,7 @@ std::string ProfileCompilationInfo::GetProfileDexFileAugmentedKey(
 
 // Returns the basename of the location (e.g. "base.apk" from "/dir/base.apk").
 std::string_view ProfileCompilationInfo::GetLocationBasename(std::string_view base_location) {
-  DCHECK(!DexFileLoader::IsMultiDexLocation(DexLocation(base_location)));
+  DCHECK(DexLocation(base_location).IsPrimary());
   size_t last_sep_index = base_location.find_last_of('/');
   return base_location.substr(last_sep_index == std::string_view::npos ? 0 : last_sep_index + 1);
 }
@@ -653,7 +653,7 @@ std::string_view ProfileCompilationInfo::GetLocationBasename(std::string_view ba
 // collide with other entries.
 std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(std::string_view base_location,
                                                              std::string_view entry_name) {
-  DCHECK(!DexFileLoader::IsMultiDexLocation(DexLocation(base_location)));
+  DCHECK(DexLocation(base_location).IsPrimary());
   std::string_view filename = GetLocationBasename(base_location);
   if (entry_name.empty() || entry_name == "classes.dex" || entry_name == "0") {
     return std::string(filename);  // No suffix for the first dex file. It is implicit.
@@ -664,17 +664,24 @@ std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(std::string_view ba
 std::string ProfileCompilationInfo::GetProfileDexFileBaseKey(const DexFile* dex_file) {
   DCHECK(dex_file != nullptr);
   const DexLocation& location = dex_file->GetLocation();
-  size_t index = DexFileLoader::SplitMultiDexLocation(location.ToString()).second;
+  size_t index = location.Index();
   if (dex_file->HasDexContainer()) {
     // Use the new "!1" syntax for container dex files, since just the zip entry name isn't unique.
-    return GetProfileDexFileBaseKey(DexFileLoader::GetBaseLocation(location),
-                                    std::to_string(index));
+    return GetProfileDexFileBaseKey(location.Base(), std::to_string(index));
   } else {
     // Use the old "!classes2.dex" syntax for backwards compatibility.
     return GetProfileDexFileBaseKey(
-        DexFileLoader::GetBaseLocation(location),
+        location.Base(),
         index == 0 ? "" : DexFileLoader::GetMultiDexZipEntryName(index));
   }
+}
+
+bool ProfileCompilationInfo::IsBaseKeyEquivalent(std::string_view key1, std::string_view key2) {
+  if (key1 == key2) {
+    return true;
+  }
+  return DexLocation::Base(key1) == DexLocation::Base(key2) &&
+         DexLocation::Index(key1) == DexLocation::Index(key2);
 }
 
 std::string_view ProfileCompilationInfo::GetBaseKeyViewFromAugmentedKey(
@@ -795,28 +802,42 @@ bool ProfileCompilationInfo::Load(const std::string& filename, bool clear_if_inv
     return false;
   }
 
-#ifdef _WIN32
-  int flags = O_RDWR;
-#else
-  int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+  bool clear_file_if_invalid = clear_if_invalid && !HasArtService();
+  int flags = clear_file_if_invalid ? O_RDWR : O_RDONLY;
+#ifndef _WIN32
+  flags |= O_NOFOLLOW | O_CLOEXEC;
 #endif
-  // There's no need to fsync profile data right away. We get many chances
-  // to write it again in case something goes wrong. We can rely on a simple
-  // close(), no sync, and let to the kernel decide when to write to disk.
-  ScopedFlock profile_file =
-      LockedFile::Open(filename.c_str(), flags, /*block=*/false, &error);
 
-  if (profile_file.get() == nullptr) {
+  // There's no need to fsync profile data right away. We get many chances to write it again in case
+  // something goes wrong. We can rely on a simple close(), no sync, and let to the kernel decide
+  // when to write to disk.
+  std::unique_ptr<File> profile_file(
+      OS::OpenFileWithFlags(filename.c_str(), flags, /*auto_flush=*/false));
+  if (profile_file == nullptr) {
     if (clear_if_invalid && errno == ENOENT) {
       return true;
     }
-    LOG(WARNING) << "Couldn't lock the profile file " << filename << ": " << error;
+    PLOG(WARNING) << "Couldn't open the profile file " << filename;
     return false;
   }
+  profile_file->MarkUnchecked();
 
-  int fd = profile_file->Fd();
+  ScopedFlock scoped_flock = nullptr;
+  if (!HasArtService()) {
+    // Prior to U, SELinux policy doesn't allow apps to create profile files.
+    // Additionally, when installd is being used for dexopt, it acquires a flock when working on a
+    // profile. It's unclear to us whether the flock means that the file at the fd shouldn't change
+    // or that the file at the path shouldn't change, especially when the installd code is modified
+    // by partners. Therefore, we fall back to using a flock as well just to be safe.
+    scoped_flock = LockedFile::DupOf(
+        profile_file->Fd(), filename, !clear_file_if_invalid, /*block=*/true, &error);
+    if (scoped_flock == nullptr) {
+      LOG(WARNING) << error;
+      return false;
+    }
+  }
 
-  ProfileLoadStatus status = LoadInternal(fd, &error);
+  ProfileLoadStatus status = LoadInternal(profile_file->Fd(), &error);
   if (status == ProfileLoadStatus::kSuccess) {
     return true;
   }
@@ -830,7 +851,8 @@ bool ProfileCompilationInfo::Load(const std::string& filename, bool clear_if_inv
     // Clear in memory data.
     ClearData();
 
-    if (HasArtService() || profile_file->ClearContent()) {
+    DCHECK_IMPLIES(clear_file_if_invalid, scoped_flock != nullptr);
+    if (!clear_file_if_invalid || profile_file->ClearContent()) {
       return true;
     } else {
       PLOG(WARNING) << "Could not clear profile file: " << filename;
@@ -859,7 +881,7 @@ bool ProfileCompilationInfo::Save(const std::string& filename,
     return SaveFallback(filename, bytes_written, flush);
   }
 
-  std::string tmp_filename = filename + ".XXXXXX.tmp";
+  std::string tmp_filename = filename + kProfileTempSuffix.data();
   // mkstemps creates the file with permissions 0600, which is the desired permissions, so there's
   // no need to chmod.
   android::base::unique_fd fd(mkostemps(tmp_filename.data(), /*suffixlen=*/4, O_CLOEXEC));
@@ -1429,7 +1451,7 @@ const ProfileCompilationInfo::DexFileData* ProfileCompilationInfo::FindDexDataUs
   if (annotation == ProfileSampleAnnotation::kNone) {
     std::string profile_key = GetProfileDexFileBaseKey(dex_file);
     for (const std::unique_ptr<DexFileData>& dex_data : info_) {
-      if (profile_key == GetBaseKeyViewFromAugmentedKey(dex_data->profile_key)) {
+      if (IsBaseKeyEquivalent(profile_key, GetBaseKeyViewFromAugmentedKey(dex_data->profile_key))) {
         if (!ChecksumMatch(dex_data->checksum, dex_file->GetLocationChecksum())) {
           return nullptr;
         }
@@ -1438,7 +1460,20 @@ const ProfileCompilationInfo::DexFileData* ProfileCompilationInfo::FindDexDataUs
     }
   } else {
     std::string profile_key = GetProfileDexFileAugmentedKey(dex_file, annotation);
-    return FindDexData(profile_key, dex_file->GetLocationChecksum());
+    const DexFileData* result = FindDexData(profile_key, dex_file->GetLocationChecksum());
+    if (result != nullptr) {
+      return result;
+    }
+    std::string base_key = GetProfileDexFileBaseKey(dex_file);
+    for (const std::unique_ptr<DexFileData>& dex_data : info_) {
+      if (annotation == GetAnnotationFromKey(dex_data->profile_key) &&
+          IsBaseKeyEquivalent(base_key, GetBaseKeyViewFromAugmentedKey(dex_data->profile_key))) {
+        if (!ChecksumMatch(dex_data->checksum, dex_file->GetLocationChecksum())) {
+          return nullptr;
+        }
+        return dex_data.get();
+      }
+    }
   }
 
   return nullptr;
@@ -1449,7 +1484,7 @@ void ProfileCompilationInfo::FindAllDexData(
     /*out*/ std::vector<const ProfileCompilationInfo::DexFileData*>* result) const {
   std::string profile_key = GetProfileDexFileBaseKey(dex_file);
   for (const std::unique_ptr<DexFileData>& dex_data : info_) {
-    if (profile_key == GetBaseKeyViewFromAugmentedKey(dex_data->profile_key)) {
+    if (IsBaseKeyEquivalent(profile_key, GetBaseKeyViewFromAugmentedKey(dex_data->profile_key))) {
       if (ChecksumMatch(dex_data->checksum, dex_file->GetLocationChecksum())) {
         result->push_back(dex_data.get());
       }
@@ -1560,7 +1595,7 @@ bool ProfileCompilationInfo::Load(
   if (status == ProfileLoadStatus::kSuccess) {
     return true;
   } else {
-    LOG(WARNING) << "Error when reading profile: " << error;
+    LOG(WARNING) << ART_FORMAT("Error when reading profile fd={}: {}", fd, error);
     return false;
   }
 }
@@ -2414,12 +2449,32 @@ bool ProfileCompilationInfo::ContainsClass(const DexFile& dex_file,
   return (dex_data != nullptr) && dex_data->ContainsClass(type_idx);
 }
 
-uint32_t ProfileCompilationInfo::GetNumberOfMethods() const {
+uint32_t ProfileCompilationInfo::GetNumberOfMethodsForCompilation(bool is_low_memory_mode) const {
   uint32_t total = 0;
   for (const std::unique_ptr<DexFileData>& dex_data : info_) {
-    total += dex_data->method_map.size();
+    total += dex_data->GetNumberOfMethodsForCompilation(is_low_memory_mode);
   }
   return total;
+}
+
+uint32_t ProfileCompilationInfo::GetNumberOfAllMethodFlags() const {
+  uint32_t total = 0;
+  for (const std::unique_ptr<DexFileData>& dex_data : info_) {
+    total += dex_data->method_map.size() + dex_data->method_bitmap.PopCount();
+  }
+  return total;
+}
+
+bool ProfileCompilationInfo::IsMethodForCompilation(ProfileIndexType profile_index,
+                                                    uint16_t method_index,
+                                                    bool is_low_memory_mode) const {
+  if (IsHotMethod(profile_index, method_index)) {
+    return true;
+  }
+  if (!is_low_memory_mode && IsStartupMethod(profile_index, method_index)) {
+    return true;
+  }
+  return false;
 }
 
 uint32_t ProfileCompilationInfo::GetNumberOfResolvedClasses() const {
@@ -2475,7 +2530,7 @@ std::string ProfileCompilationInfo::DumpInfo(const std::vector<const DexFile*>& 
       // Replace the (empty) multidex suffix of the first key with a substitute for easier reading.
       std::string base_key = GetBaseKeyFromAugmentedKey(dex_data->profile_key);
       DexLocation multidex = DexLocation(base_key);
-      std::string filename = DexFileLoader::GetBaseLocation(multidex);
+      std::string_view filename = multidex.Base();
       if (filename.size() == base_key.size()) {
         os << kFirstDexFileKeySubstitute;
       } else {
@@ -2488,8 +2543,8 @@ std::string ProfileCompilationInfo::DumpInfo(const std::vector<const DexFile*>& 
     os << " [num_method_ids=" << dex_data->num_method_ids << "]";
     const DexFile* dex_file = nullptr;
     for (const DexFile* current : dex_files) {
-      if (GetBaseKeyViewFromAugmentedKey(dex_data->profile_key) ==
-              GetProfileDexFileBaseKey(current) &&
+      if (IsBaseKeyEquivalent(GetBaseKeyViewFromAugmentedKey(dex_data->profile_key),
+                              GetProfileDexFileBaseKey(current)) &&
           ChecksumMatch(dex_data->checksum, current->GetLocationChecksum())) {
         dex_file = current;
         break;
@@ -2766,10 +2821,12 @@ bool ProfileCompilationInfo::GenerateTestProfile(
 
 bool ProfileCompilationInfo::IsEmpty() const {
   DCHECK_EQ(info_.size(), profile_key_map_.size());
-  // Note that this doesn't look at the bitmap region, so we will return true
-  // when the profile contains only non-hot methods. This is generally ok
-  // as for speed-profile to be useful we do need hot methods and resolved classes.
-  return GetNumberOfMethods() == 0 && GetNumberOfResolvedClasses() == 0;
+  for (const std::unique_ptr<DexFileData>& dex_data : info_) {
+    if (!dex_data->method_map.empty() || dex_data->method_bitmap.HasSomeBitSet()) {
+      return false;
+    }
+  }
+  return GetNumberOfResolvedClasses() == 0;
 }
 
 ProfileCompilationInfo::InlineCacheMap*
@@ -2929,8 +2986,8 @@ bool ProfileCompilationInfo::UpdateProfileKeys(
         if (dex_file->GetHeader().HasDexContainer()) {
           // DEX v41 introduces dex containers, which store multipe dex files per zip entry.
           // This means the ZIP CRC32 alone isn't unique, so also check the location suffix.
-          if (DexFileLoader::SplitMultiDexLocation(old_base_key).second !=
-              DexFileLoader::SplitMultiDexLocation(new_base_key).second) {
+          if (DexLocation::Index(old_base_key) !=
+              DexLocation::Index(new_base_key)) {
             continue;
           }
         }
@@ -3498,6 +3555,24 @@ uint32_t ProfileCompilationInfo::DexFileData::CountStartupMethods() const {
     }
   }
   return num_startup_methods;
+}
+
+uint32_t ProfileCompilationInfo::DexFileData::GetNumberOfMethodsForCompilation(
+    bool is_low_memory_mode) const {
+  if (is_low_memory_mode) {
+    return method_map.size();
+  }
+  size_t startup_index = FlagBitmapIndex(MethodHotness::kFlagStartup);
+  uint32_t startup_count =
+      method_bitmap.Subregion(startup_index * num_method_ids, num_method_ids).PopCount();
+  uint32_t hot_and_startup = 0;
+  for (const auto& entry : method_map) {
+    uint16_t method_idx = entry.first;
+    if (method_bitmap.LoadBit(MethodFlagBitmapIndex(MethodHotness::kFlagStartup, method_idx))) {
+      hot_and_startup++;
+    }
+  }
+  return method_map.size() + startup_count - hot_and_startup;
 }
 
 void ProfileCompilationInfo::DexFileData::WriteClassSet(
