@@ -4,7 +4,7 @@
 
   // Placeholder module version to be replaced during build.
   // Do not change!
-  "version": 373015000,
+  "version": 373016000,
 
   "provideNativeLibs": [
     "libjdwp.so"
