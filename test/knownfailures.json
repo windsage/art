@@ -1172,7 +1172,8 @@
           "2412-invokeinterface-range",
           "2417-proxy-getclass",
           "2419-jni-unwind-instrumentation",
-          "2421-const-method-handle-illegalaccess"
+          "2421-const-method-handle-illegalaccess",
+          "2422-realloc-proxy"
         ],
         "variant": "jvm",
         "bug": "b/73888836"
@@ -1771,7 +1772,8 @@
                 "2239-varhandle-perf-vh-set-bav",
                 "2239-varhandle-perf-vh-unsafe-cas",
                 "2239-varhandle-perf-vh-unsafe-get",
-                "2239-varhandle-perf-vh-unsafe-put"],
+                "2239-varhandle-perf-vh-unsafe-put",
+                "2410-too-many-methods"],
       "bug": "b/328023607",
       "description": ["Fails on QEMU"],
       "env_vars": {"ART_TEST_ON_VM": "true"}

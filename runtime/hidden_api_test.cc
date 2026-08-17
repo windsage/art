@@ -653,7 +653,7 @@ TEST_F(HiddenApiTest, CheckMemberSignatureForProxyClass) {
   ArtField* field = nullptr;
   for (size_t i = 0; i < proxyClass->NumFields(); ++i) {
     ArtField* f = proxyClass->GetField(i);
-    if (strcmp("interfaces", f->GetName()) == 0) {
+    if (strcmp("interfaces", f->GetName(proxyClass.Get())) == 0) {
       field = f;
       break;
     }
@@ -756,6 +756,24 @@ TEST_F(HiddenApiTest, DexDomain_SystemSystemExtFrameworkDir_MultiDex) {
       "/system/system_ext/framework/multifoo.jar";
   ASSERT_TRUE(LocationIsOnSystemExtFramework(system_ext_framework_multi_location_path));
   TestLocation(system_ext_framework_multi_location_path, hiddenapi::Domain::kPlatform);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_Traversal) {
+  std::string traversal_location_path = "/system/framework/../../data/foo.jar";
+  ASSERT_FALSE(LocationIsOnSystemFramework(traversal_location_path));
+  TestLocation(traversal_location_path, hiddenapi::Domain::kApplication);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_Dot) {
+  std::string dot_location_path = "/system/framework/./foo.jar";
+  ASSERT_TRUE(LocationIsOnSystemFramework(dot_location_path));
+  TestLocation(dot_location_path, hiddenapi::Domain::kPlatform);
+}
+
+TEST_F(HiddenApiTest, DexDomain_SystemFrameworkDir_TraversalMultiDex) {
+  std::string traversal_multi_location_path = "/system/framework/../../data/multifoo.jar";
+  ASSERT_FALSE(LocationIsOnSystemFramework(traversal_multi_location_path));
+  TestLocation(traversal_multi_location_path, hiddenapi::Domain::kApplication);
 }
 
 }  // namespace art
